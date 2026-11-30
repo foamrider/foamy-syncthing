@@ -156,7 +156,7 @@ multiply, AVX2, BMI2 and ADX on x86-64 (Intel Broadwell, AMD Zen or newer),
 or the crypto extensions on ARMv8 (a Raspberry Pi 5, not a Pi 4); without
 them plain HTTP still works, and with an HTTPS GUI the panel says HTTPS isn't
 supported on this CPU (in English, like the core's other connection errors).
-Third-party licenses: `LICENSE-NATIVE-DEPENDENCIES`.
+Third-party notices: [`THIRD_PARTY_NOTICES.md`](THIRD_PARTY_NOTICES.md).
 
 This port is ours to maintain: Syncshell's later releases are not picked
 up automatically (DEVELOPMENT.md explains how to carry a fix over).
@@ -285,9 +285,8 @@ Norwegian Bokmål; missing strings fall back to English).
 
 Plugin code is [MIT](LICENSE). The native core is a port of Syncshell's
 ([MIT](LICENSE-SYNCSHELL), © IlyaZar). The helper binaries also contain the
-Rust standard library, musl and the crates listed in
-[LICENSE-NATIVE-DEPENDENCIES](LICENSE-NATIVE-DEPENDENCIES) (MIT, MIT-0, ISC
-and BSD-3-Clause). Shared components in
+third-party crates and toolchain runtime code listed with their notices in
+[THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md). Shared components in
 `kit/` come from [foamy-kit](https://github.com/foamrider/foamy-kit) (MIT;
 Lucide icons ISC, `kit/LICENSE-LUCIDE`; parts adapted from Omarchy, MIT,
 `kit/LICENSE-OMARCHY` and `LICENSE-OMARCHY`).

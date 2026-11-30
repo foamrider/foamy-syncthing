@@ -78,9 +78,19 @@ test('localized summary translates counts without translating folder names', () 
   assert.deepEqual([paused.title, paused.detail], ['Some folders paused', '']);
   const missing = panel.compactSummary({online: false, installationState: 'missing', summaryText: 'Syncthing is not installed'}, [], tr, tn);
   assert.deepEqual([missing.title, missing.detail], ['Syncthing is not installed', '']);
-  // Starting up still says what it waits for.
-  assert.equal(panel.compactSummary({online: false, installationState: 'existing', summaryText: 'Finding Syncthing'}, [], tr, tn).detail, 'Waiting for the local service');
+  // Starting up and static summary details translate without passing synced filenames through t().
+  assert.equal(panel.compactSummary({online: false, installationState: 'existing', summaryText: 'Finding Syncthing'}, [], tr, tn).detail, 'Venter på den lokale tjenesten');
+  assert.equal(panel.compactSummary({serviceAvailable: true, serviceActive: false}, [], tr, tn).detail, 'Start synkronisering for å koble til igjen');
+  assert.equal(panel.compactSummary(ready, [], tr, tn).detail, 'Legg til en mappe i innstillingene');
+  assert.equal(panel.compactSummary(ready, [{state: 'scanning', scanning: true}], tr, tn).detail, 'Ser etter lokale endringer');
+  assert.equal(panel.compactSummary(ready, [{state: 'unknown'}], tr, tn).detail, 'Venter på mappestatus');
+  assert.equal(panel.compactSummary(ready, [{state: 'error', problem: true}], tr, tn).detail, 'Se mappefeilene nedenfor');
+  assert.equal(panel.compactSummary(ready, [{state: 'idle', problem: true, outOfSync: true}], tr, tn).detail, 'Se de berørte mappene i nettgrensesnittet');
+  assert.equal(panel.compactSummary({...ready, hasConflicts: true}, [{state: 'idle'}], tr, tn).detail, 'Synkroniseringskonflikter oppdaget');
   assert.equal(panel.compactSummary(ready, [{state: 'syncing', label: 'Settings', syncing: true, needBytes: 1024, globalBytes: 2048}], tr, tn).detail, 'Settings · 1.0 KiB gjenstår');
+  for (const name of ['Settings', '%1 devices', '{count} files · {size}']) {
+    assert.equal(panel.compactSummary({...ready, syncActivityDetail: name}, [{state: 'idle'}], tr, tn).detail, name);
+  }
   assert.equal(panel.compactSummary({...ready, hasConflicts: true}, [{state: 'idle', conflict: true}], tr, tn).detail, 'Synkroniseringskonflikter i 1 mappe');
   // "Installation needs cleanup" names the file in the way, literally.
   const unit = '/home/me/.config/systemd/user/syncthing.service';
@@ -90,7 +100,7 @@ test('localized summary translates counts without translating folder names', () 
   assert.equal(summary.detail, `${unit} finnes, men Syncthing er ikke installert`);
   const odd = '/home/{path} %1/syncthing';
   assert.equal(panel.compactSummary({...blocked, installationBlocker: odd}, [], tr, tn).detail.startsWith(odd + ' finnes'), true);
-  assert.equal(panel.compactSummary({...blocked, installationBlocker: ''}, [], tr, tn).detail, 'Waiting for the local service');
+  assert.equal(panel.compactSummary({...blocked, installationBlocker: ''}, [], tr, tn).detail, 'Venter på den lokale tjenesten');
   assert.equal(panel.compactSummary({...blocked, installationState: 'missing'}, [], tr, tn).detail, '');
   // Decimals follow the language once the service registers FoamyI18n.number.
   panel.setNumberFormat((value, decimals) => Number(value).toFixed(decimals).replace('.', ','));

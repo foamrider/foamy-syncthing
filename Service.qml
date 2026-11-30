@@ -97,6 +97,7 @@ QtObject {
   property bool folderPreparationBusy: false
   property string folderPreparationError: ""
   property string folderIdSuggestion: ""
+  property int folderPreparationGeneration: 0
 
   readonly property string syncActivityFolderId: String(currentActivity.folderId || "")
   readonly property string syncActivityAction: String(currentActivity.action || "")
@@ -327,6 +328,7 @@ QtObject {
   }
 
   function addFolder(path, label, folderId, selectedDeviceIds, pendingDeviceId) {
+    clearFolderPreparationError()
     var shared = (selectedDeviceIds || []).slice()
     return runFolderAction("folder.add-existing", "add", folderId, {
       folderId: folderId,
@@ -341,10 +343,13 @@ QtObject {
   function requestFolderIdSuggestion() {
     if (!online || folderPreparationBusy)
       return
+    var generation = ++folderPreparationGeneration
     folderPreparationBusy = true
     folderPreparationError = ""
     folderIdSuggestion = ""
     var id = core.action("folder.suggest-id", {}, function (ok, data, error) {
+      if (generation !== root.folderPreparationGeneration)
+        return
       root.folderPreparationBusy = false
       if (ok)
         root.folderIdSuggestion = String(data && data.folderId || "")
@@ -355,6 +360,12 @@ QtObject {
       folderPreparationBusy = false
       folderPreparationError = root.tr("The native core is not ready")
     }
+  }
+
+  function clearFolderPreparationError() {
+    folderPreparationGeneration++
+    folderPreparationBusy = false
+    folderPreparationError = ""
   }
 
   function clearFolderMutationMessage() {
@@ -406,7 +417,7 @@ QtObject {
       return
     }
     var scanned = folders.filter(function (folder) {
-      return !!folder.path
+      return PanelModel.resolveFolderPath(folder.path, root.homePath) !== ""
     })
     scannedFolderKey = folderKey
     if (!scanned.length) {

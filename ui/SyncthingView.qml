@@ -77,11 +77,7 @@ PanelKeyCatcher {
   readonly property var folderRows: service ? service.folderRows : []
   readonly property var pendingOffers: service ? service.pendingOfferRows : []
   readonly property string notice: service ? service.folderMutationNotice : ""
-  readonly property string errorText: {
-    if (!service)
-      return ""
-    return service.folderMutationError || service.controlError || service.folderPreparationError || service.packageError || service.conflictScanError || service.lastError || ""
-  }
+  readonly property string errorText: PanelModel.overviewError(service)
   // The title row's meta: how many devices are online. When Syncthing is not
   // reachable the hero title already says why, so the meta stays empty.
   readonly property string deviceLine: PanelModel.remoteDeviceLine(service, FoamyI18n.t)
@@ -276,16 +272,27 @@ PanelKeyCatcher {
       service.toggleService()
   }
 
+  function clearPreparationError(svc) {
+    if (svc)
+      svc.clearFolderPreparationError()
+  }
+  onAddOpenChanged: {
+    if (!addOpen)
+      clearPreparationError(service)
+  }
+
   // Add folder: opened from Settings; the Panel fills the path after browsing.
   function openAdd(pendingValue) {
     if (!canManage)
       return
     service.clearFolderMutationMessage()
+    clearPreparationError(service)
     addForm.reset()
     addOpen = true
-    service.requestFolderIdSuggestion()
     if (pendingValue)
       addForm.applyPendingFolder(pendingValue)
+    else
+      service.requestFolderIdSuggestion()
     addPage.resetScroll()
     Qt.callLater(addForm.focusPath)
   }
@@ -430,7 +437,8 @@ PanelKeyCatcher {
           Label {
             Layout.fillWidth: true
             visible: text !== ""
-            text: FoamyI18n.t(root.summary.detail)
+            objectName: "heroDetail"
+            text: root.summary.detail
             wrapMode: Text.WordWrap
             color: FoamyPalette.secondaryText
             font.pixelSize: FoamyStyle.font.bodySmall

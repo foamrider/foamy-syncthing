@@ -78,7 +78,10 @@ for line in sys.stdin:
         continue
     if action == "fake.exit":
         sys.exit(3)
-    failure = failures.get(f"{action} {args.get('folderId', '')}".strip(), failures.get(action))
+    current = state()
+    dynamic = current.get("failActions") or {}
+    key = f"{action} {args.get('folderId', '')}".strip()
+    failure = dynamic.get(key, dynamic.get(action, failures.get(key, failures.get(action))))
     if failure == "hold":
         continue
     if failure is not None:
@@ -86,6 +89,6 @@ for line in sys.stdin:
         continue
     if message.get("type") in ("refresh", "action"):
         revision += 1
-        emit({"v": 2, "type": "snapshot", "revision": revision, "state": state()})
+        emit({"v": 2, "type": "snapshot", "revision": revision, "state": current})
     data = {"folderId": "abcde-fghij"} if action == "folder.suggest-id" else {}
     emit({"v": 2, "type": "result", "id": message.get("id"), "ok": True, "data": data})

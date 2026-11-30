@@ -105,6 +105,13 @@ else
 fi
 """
 
+UWSM_STUB = """#!/usr/bin/python3 -I
+import json, os, sys
+if os.environ.get("FOAMY_OPEN_LOG"):
+    with open(os.environ["FOAMY_OPEN_LOG"], "a") as output:
+        output.write(json.dumps(sys.argv[1:]) + "\\n")
+"""
+
 SHELL = r"""
 import QtQuick
 import Quickshell
@@ -758,6 +765,8 @@ ShellRoot {
   Component { id: barComponent; MockBar { barSize: 34 } }
   FileView { id: coreLog; path: CORE_LOG; watchChanges: true; printErrors: false; onFileChanged: reload() }
   FileView { id: probeLog; path: PROBE_LOG; watchChanges: true; printErrors: false; onFileChanged: reload() }
+  FileView { id: openLog; path: OPEN_LOG; watchChanges: true; printErrors: false; onFileChanged: reload() }
+  FileView { id: languageChoice; path: Quickshell.env("OMARCHY_LANGUAGE_FILE") }
   FileView { id: snapshotFile; path: SNAPSHOT; blockLoading: true; blockWrites: true; printErrors: false }
   Connections {
     target: shell.service
@@ -1019,10 +1028,133 @@ ShellRoot {
           expect(function() { return service.online && !service.refreshing }, 10000, "Syncthing is back again", function() {
             check(service.folderMutationError === "", "the refused unlink's message goes with the outage: " + service.folderMutationError)
             check(actions().length === mark, "no other action: " + JSON.stringify(since()))
-            console.log("FOAMY CHECKS " + checks)
-            console.log("FOAMY DONE")
-            Qt.quit()
+            failedSuggestId()
           })
+        })
+      })
+    })
+  }
+
+  function openedFolders() {
+    openLog.reload()
+    return openLog.text().split("\n").filter(function(l) { return l !== "" }).map(function(l) { return JSON.parse(l) })
+  }
+
+  // A failed suggest-id stays inside AddFolderForm, clears when editing the ID
+  // manually, starting addFolder or leaving AddFolderForm, and never masks a
+  // later folderMutationError or shows on the Overview.
+  function failedSuggestId() {
+    service.controlError = ""
+    rewrite(function(state) {
+      state.failActions = {
+        "folder.suggest-id": { code: "err", message: "Cannot suggest ID" },
+        "folder.add-existing": { code: "path_missing", message: "missing" }
+      }
+    })
+    panel.openSettings()
+    expect(function() { return panel.opened && panel.editingSettings && panel.view !== null }, 10000, "Settings open for suggest-id", function() {
+      var view = panel.view
+      var formError = shell.find(view, "formError")
+      var idField = shell.find(view, "idField")
+      view.openAdd("")
+      expect(function() { return !service.folderPreparationBusy && service.folderPreparationError !== "" }, 10000, "suggest-id fails", function() {
+        check(formError && formError.text === "Cannot suggest ID", "AddFolderForm shows suggest-id error: " + (formError && formError.text))
+        check(view.errorText === "", "folderPreparationError stays off the overview: " + view.errorText)
+        view.setAddPath("/home/me/Missing")
+        idField.text = "manual-id"
+        shell.find(view, "submitButton").clicked()
+        expect(function() { return !service.folderMutationBusy && service.folderMutationError !== "" }, 10000, "addFolder fails with path_missing", function() {
+          check(service.folderPreparationError === "", "starting addFolder clears folderPreparationError: " + service.folderPreparationError)
+          check(formError && formError.text === "The directory does not exist. Choose an existing directory.",
+                "addFolder failure replaces suggest-id error: " + (formError && formError.text))
+          service.clearFolderMutationMessage()
+          service.requestFolderIdSuggestion()
+          expect(function() { return !service.folderPreparationBusy && service.folderPreparationError === "Cannot suggest ID" }, 10000, "second suggest-id fails", function() {
+            idField.text = "edited-id"
+            idField.textEdited()
+            check(service.folderPreparationError === "" && formError.text === "",
+                  "editing the folder ID clears suggest-id error: " + JSON.stringify(formError.text))
+            service.requestFolderIdSuggestion()
+            expect(function() { return !service.folderPreparationBusy && service.folderPreparationError === "Cannot suggest ID" }, 10000, "third suggest-id fails", function() {
+              view.closeAdd()
+              check(service.folderPreparationError === "", "leaving Add folder clears suggest-id error: " + service.folderPreparationError)
+              panel.closeSettings()
+              check(view.errorText === "", "overview has no leaked suggest-id error: " + view.errorText)
+              rewrite(function(state) { delete state.failActions })
+              mark = actions().length
+              literalActivity()
+            })
+          })
+        })
+      })
+    })
+  }
+
+  // Static summary details translate in Norwegian while synced filenames stay literal.
+  function literalActivity() {
+    var view = panel.view
+    var title = shell.find(view, "heroTitle")
+    var detail = shell.find(view, "heroDetail")
+    languageChoice.setText("no\n")
+    rewrite(function(state) { state.folders[0].status.state = "scanning" })
+    check(service.refresh(), "scanning refresh starts")
+    expect(function() { return Kit.FoamyI18n.language === "no" && !service.refreshing }, 10000, "Norwegian scanning summary", function() {
+      check(title && title.text === "Skanner mapper" && detail && detail.text === "Ser etter lokale endringer",
+            "static summary detail translates: " + JSON.stringify([title && title.text, detail && detail.text]))
+      rewrite(function(state) {
+        state.folders[0].status.state = "idle"
+        state.activity = { current: { folderId: "docs", detail: "Settings" } }
+      })
+      check(service.refresh(), "Settings filename refresh starts")
+      expect(function() { return !service.refreshing }, 10000, "Settings filename summary", function() {
+        check(title && title.text === "Synkroniserer filer" && detail && detail.text === "Settings",
+              "synced filename matching catalog key stays literal: " + JSON.stringify(detail && detail.text))
+        rewrite(function(state) {
+          state.activity = { current: { folderId: "docs", detail: "%1 devices" } }
+        })
+        check(service.refresh(), "plural-key filename refresh starts")
+        expect(function() { return !service.refreshing }, 10000, "plural-key filename summary", function() {
+          check(detail && detail.text === "%1 devices",
+                "synced filename matching plural catalog key stays literal: " + JSON.stringify(detail && detail.text))
+          languageChoice.setText("en\n")
+          rewrite(function(state) { delete state.activity })
+          expect(function() { return Kit.FoamyI18n.language === "en" }, 10000, "English restored", openFolders)
+        })
+      })
+    })
+  }
+
+  // Panel.openFolder launches xdg-open only for resolved absolute paths without control chars.
+  function openFolders() {
+    var realHome = panel.homePath
+    panel.openFolder(null)
+    panel.openFolder({ path: "" })
+    panel.openFolder({ path: "/srv/bad\nname" })
+    panel.openFolder({ path: "/srv/bad\u007fname" })
+    panel.openFolder({ path: "~/Valid1" })
+    expect(function() {
+      return openedFolders().some(function(argv) { return argv[2] === realHome + "/Valid1" })
+    }, 10000, "valid ~ folder opens with HOME set", function() {
+      panel.homePath = ""
+      panel.openFolder({ path: "~/Docs" })
+      panel.openFolder({ path: "Docs" })
+      panel.openFolder({ path: "https://evil.example" })
+      panel.homePath = "relative/home"
+      panel.openFolder({ path: "~/Docs" })
+      panel.openFolder({ path: "Docs" })
+      panel.openFolder({ path: "/srv/Valid2" })
+      expect(function() {
+        return openedFolders().some(function(argv) { return argv[2] === "/srv/Valid2" })
+      }, 10000, "valid absolute folder opens without HOME", function() {
+        wait.after(300, function() {
+          var got = JSON.stringify(openedFolders())
+          var expected = JSON.stringify([["--", "xdg-open", realHome + "/Valid1"], ["--", "xdg-open", "/srv/Valid2"]])
+          check(got === expected, "only validated absolute folder paths reach xdg-open: " + got)
+          panel.homePath = realHome
+          mark = actions().length
+          console.log("FOAMY CHECKS " + checks)
+          console.log("FOAMY DONE")
+          Qt.quit()
         })
       })
     })
@@ -1679,13 +1811,22 @@ def run(
             "CORE_LOG", json.dumps(str(work / "core.log"))
         )
         qml = qml.replace("PICKER_LOG", json.dumps(str(work / "picker.log")))
+        qml = qml.replace("OPEN_LOG", json.dumps(str(work / "open.log")))
         qml = qml.replace("HANG_PID", json.dumps(str(work / "probe-hang.pid")))
         qml = qml.replace("SNAPSHOT", json.dumps(str(work / "snapshot.json")))
         (work / "probe.log").touch()
         (work / "core.log").touch()
         (work / "picker.log").touch()
+        (work / "open.log").touch()
         bus = SilentBus(work / "picker.log")
-        runner = harness.Run(host, qml, plugin=plugin, prefix=f"foamy-syncthing-qs-{host}-", theme=theme)
+        runner = harness.Run(
+            host,
+            qml,
+            plugin=plugin,
+            prefix=f"foamy-syncthing-qs-{host}-",
+            theme=theme,
+            fakebin={"uwsm-app": UWSM_STUB},
+        )
         if snapshot is None:
             write_snapshot(work, Path(runner.env["HOME"]))
         else:
@@ -1696,6 +1837,7 @@ def run(
                 "FAKE_CORE_LOG": str(work / "core.log"),
                 "FAKE_CORE_HELPER": str(work / "foamy-syncthing-helper"),
                 "FOAMY_PROBE_LOG": str(work / "probe.log"),
+                "FOAMY_OPEN_LOG": str(work / "open.log"),
                 "FAKE_PICKER_BUS": bus.address,
             }
         )

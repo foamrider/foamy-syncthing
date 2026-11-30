@@ -129,10 +129,11 @@ Panel {
     if (syncthing && syncthing.online && syncthing.baseUrl)
       Qt.openUrlExternally(syncthing.baseUrl)
   }
+  property string homePath: Quickshell.env("HOME") || ""
   function openFolder(folder) {
-    var path = PanelModel.resolveFolderPath(folder ? folder.path : "", Quickshell.env("HOME") || "")
-    if (path)
-      Quickshell.execDetached(["uwsm-app", "--", "xdg-open", path])
+    var resolved = PanelModel.resolveFolderPath(folder ? folder.path : "", homePath)
+    if (resolved.startsWith("/") && !/[\u0000-\u001f\u007f-\u009f]/.test(resolved))
+      Quickshell.execDetached(["uwsm-app", "--", "xdg-open", resolved])
   }
 
   // The folder chooser is the desktop's (xdg-desktop-portal, through the

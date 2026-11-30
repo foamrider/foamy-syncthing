@@ -32,6 +32,10 @@ Column {
 
   spacing: FoamyStyle.sectionGap
 
+  function clearPreparationError(svc) {
+    if (svc)
+      svc.clearFolderPreparationError()
+  }
   function reset() {
     pathField.text = ""
     labelField.text = ""
@@ -92,6 +96,7 @@ Column {
     var pending = service && service.pendingFolders ? service.pendingFolders[id] || ({}) : ({})
     var offer = (pending.offeredBy || ({}))[deviceId] || ({})
     idEdited = true
+    clearPreparationError(service)
     idField.text = id
     labelField.text = String(offer.label || id)
     labelFromOffer = true
@@ -250,11 +255,15 @@ Column {
       spacing: FoamyStyle.gap
       Field {
         id: idField
+        objectName: "idField"
         Layout.fillWidth: true
         Layout.minimumWidth: 0
         placeholderText: root.service && root.service.folderPreparationBusy ? FoamyI18n.t("Generating…") : FoamyI18n.t("Folder identity")
         Accessible.name: FoamyI18n.t("Folder ID")
-        onTextEdited: root.idEdited = true
+        onTextEdited: {
+          root.idEdited = true
+          root.clearPreparationError(root.service)
+        }
         onAccepted: root.submit()
       }
       FoamyAction {
@@ -306,6 +315,7 @@ Column {
     width: parent.width
     spacing: FoamyStyle.gap
     Hint {
+      objectName: "formError"
       visible: text !== ""
       width: parent.width
       text: root.pasteError !== "" ? FoamyI18n.t(root.pasteError) : root.service ? root.service.folderPreparationError || root.service.folderMutationError : ""

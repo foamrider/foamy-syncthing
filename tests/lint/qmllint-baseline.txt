@@ -51,8 +51,6 @@ ui/SyncthingView.qml: missing-property: Member "canInstall" not found on type "Q
 ui/SyncthingView.qml: missing-property: Member "canInstall" not found on type "QObject" | tooltipText: root.service && root.service.canInstall ? FoamyI18n.t("Install Syncthing") : FoamyI18n.t(root.service && root.service.serviceActive ? "Stop syncing
 ui/SyncthingView.qml: missing-property: Member "clearFolderMutationMessage" not found on type "QObject" | service.clearFolderMutationMessage()
 ui/SyncthingView.qml: missing-property: Member "compactSummary" not found on type "QObject" | readonly property var summary: service ? service.compactSummary : ({
-ui/SyncthingView.qml: missing-property: Member "conflictScanError" not found on type "QObject" | return service.folderMutationError || service.controlError || service.folderPreparationError || service.packageError || service.conflictScanError || service.las
-ui/SyncthingView.qml: missing-property: Member "controlError" not found on type "QObject" | return service.folderMutationError || service.controlError || service.folderPreparationError || service.packageError || service.conflictScanError || service.las
 ui/SyncthingView.qml: missing-property: Member "deviceCounts" not found on type "QObject" | readonly property var counts: service ? service.deviceCounts : ({
 ui/SyncthingView.qml: missing-property: Member "folderMutationAction" not found on type "QObject" | if (service && service.folderMutationBusy && service.folderMutationAction === "add")
 ui/SyncthingView.qml: missing-property: Member "folderMutationAction" not found on type "QObject" | saving: !!root.service && root.service.folderMutationBusy && root.service.folderMutationAction === "add"
@@ -61,16 +59,12 @@ ui/SyncthingView.qml: missing-property: Member "folderMutationBusy" not found on
 ui/SyncthingView.qml: missing-property: Member "folderMutationBusy" not found on type "QObject" | if (service && service.folderMutationBusy && service.folderMutationAction === "add")
 ui/SyncthingView.qml: missing-property: Member "folderMutationBusy" not found on type "QObject" | readonly property bool canManage: online && !service.folderMutationBusy
 ui/SyncthingView.qml: missing-property: Member "folderMutationBusy" not found on type "QObject" | saving: !!root.service && root.service.folderMutationBusy && root.service.folderMutationAction === "add"
-ui/SyncthingView.qml: missing-property: Member "folderMutationError" not found on type "QObject" | return service.folderMutationError || service.controlError || service.folderPreparationError || service.packageError || service.conflictScanError || service.las
 ui/SyncthingView.qml: missing-property: Member "folderMutationError" not found on type "QObject" | text: root.service ? root.service.folderMutationError : ""
 ui/SyncthingView.qml: missing-property: Member "folderMutationNotice" not found on type "QObject" | readonly property string notice: service ? service.folderMutationNotice : ""
-ui/SyncthingView.qml: missing-property: Member "folderPreparationError" not found on type "QObject" | return service.folderMutationError || service.controlError || service.folderPreparationError || service.packageError || service.conflictScanError || service.las
 ui/SyncthingView.qml: missing-property: Member "folderRows" not found on type "QObject" | readonly property var folderRows: service ? service.folderRows : []
 ui/SyncthingView.qml: missing-property: Member "hasProblems" not found on type "QObject" | color: root.service && root.service.hasProblems ? FoamyPalette.onSurface(FoamyPalette.error, root.bandSurface) : FoamyPalette.text
 ui/SyncthingView.qml: missing-property: Member "installSyncthing" not found on type "QObject" | service.installSyncthing()
-ui/SyncthingView.qml: missing-property: Member "lastError" not found on type "QObject" | return service.folderMutationError || service.controlError || service.folderPreparationError || service.packageError || service.conflictScanError || service.las
 ui/SyncthingView.qml: missing-property: Member "online" not found on type "QObject" | readonly property bool online: !!service && service.online
-ui/SyncthingView.qml: missing-property: Member "packageError" not found on type "QObject" | return service.folderMutationError || service.controlError || service.folderPreparationError || service.packageError || service.conflictScanError || service.las
 ui/SyncthingView.qml: missing-property: Member "packageStatus" not found on type "QObject" | text: root.service ? FoamyI18n.t(root.service.packageStatus) : ""
 ui/SyncthingView.qml: missing-property: Member "pendingOfferRows" not found on type "QObject" | readonly property var pendingOffers: service ? service.pendingOfferRows : []
 ui/SyncthingView.qml: missing-property: Member "recover" not found on type "QObject" | root.service.recover()

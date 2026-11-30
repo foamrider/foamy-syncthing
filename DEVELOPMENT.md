@@ -54,7 +54,7 @@ Rebuild (developers only; needs rustup with Rust 1.99.1, both musl targets,
 ```sh
 export CARGO_TARGET_DIR=~/.cache/foamy-native/foamy-syncthing   # never inside the plugin
 kit/native/build-native.sh . --test      # cargo fmt --check, clippy -D warnings, cargo test
-kit/native/build-native.sh .             # both arches into bin/<arch>/, writes native/native.pin
+kit/native/build-native.sh .             # both arches into bin/<arch>/, writes native/native.pin and THIRD_PARTY_NOTICES.md
 kit/native/build-native.sh . --verify    # clean rebuild, byte compare
 python3 -I -m unittest discover -s tests -p 'test_*.py'
 FOAMY_HELPER='["bin/aarch64/foamy-syncthing-helper"]' python3 -I -m unittest discover -s tests -p 'test_*.py'
@@ -62,10 +62,9 @@ bash tests/kit-check.sh
 ```
 
 Format only this crate (`cargo fmt -p foamy-syncthing-helper`, never
-`--all`). After a dependency change run `cargo update -p <crate>` in
-`native/` and regenerate `LICENSE-NATIVE-DEPENDENCIES` from the crates that
-link into the binaries (`cargo tree -e normal --target <triple>`, without
-proc macros).
+`--all`). After a dependency change run `cargo update -p <crate>`, then run
+`kit/native/build-native.sh .` so the binaries, `native/native.pin` and
+`THIRD_PARTY_NOTICES.md` are regenerated together.
 
 Porting an upstream Syncshell fix by hand:
 

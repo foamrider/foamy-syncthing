@@ -216,10 +216,40 @@ test("folder paths resolve as Syncthing's: ~ and relative paths from HOME", () =
   const panel = model("models/PanelModel.js");
   assert.equal(panel.resolveFolderPath("~", "/home/me"), "/home/me");
   assert.equal(panel.resolveFolderPath("~/Sync", "/home/me"), "/home/me/Sync");
+  assert.equal(panel.resolveFolderPath("~/Sync", "/home/me/"), "/home/me/Sync");
+  assert.equal(panel.resolveFolderPath("~", "/"), "/");
+  assert.equal(panel.resolveFolderPath("~/Sync", "/"), "/Sync");
   assert.equal(panel.resolveFolderPath("Sync/a", "/home/me"), "/home/me/Sync/a");
   assert.equal(panel.resolveFolderPath("/srv/Sync", "/home/me"), "/srv/Sync");
+  assert.equal(panel.resolveFolderPath("/srv/Sync", ""), "/srv/Sync");
   assert.equal(panel.resolveFolderPath("~other/x", "/home/me"), "/home/me/~other/x");
   assert.equal(panel.resolveFolderPath("Sync", ""), "Sync");
+  assert.equal(panel.resolveFolderPath("Sync", "relative/home"), "Sync");
+  assert.equal(panel.resolveFolderPath("~", ""), "");
+  assert.equal(panel.resolveFolderPath("~/Docs", ""), "");
+  assert.equal(panel.resolveFolderPath("~/Docs", "relative/home"), "");
+  assert.equal(panel.resolveFolderPath("~other/x", ""), "");
+  assert.equal(panel.resolveFolderPath("", "/home/me"), "");
+});
+
+test("overview error leaves out Add Folder preparation errors", () => {
+  const panel = model("models/PanelModel.js");
+  assert.equal(panel.overviewError(null), "");
+  assert.equal(panel.overviewError({ folderPreparationError: "Could not generate a folder ID" }), "");
+  assert.equal(
+    panel.overviewError({
+      folderPreparationError: "Could not generate a folder ID",
+      controlError: "Could not update the Syncthing service",
+    }),
+    "Could not update the Syncthing service",
+  );
+  assert.equal(
+    panel.overviewError({
+      folderMutationError: "Cannot pause",
+      controlError: "Could not update the Syncthing service",
+    }),
+    "Cannot pause",
+  );
 });
 
 test("encrypted shares are never offered as plain ones", () => {
