@@ -36,12 +36,24 @@ rules a change must keep.
   endpoint (never on `/rest/noauth/health`, never across a cross-origin
   redirect). With TLS on, the GUI certificate stays pinned; `--insecure-tls`
   stays limited to an explicit HTTPS endpoint.
-- **Lifecycle**: only `systemctl --user show|start|stop <unit>`, and
-  `busctl --user get-property` of that unit's `ExecStart` and `Environment`
-  (every argument whole; `systemctl show` joins argv with spaces), for the
-  unit the plugin authorizes on the command line (`--lifecycle-authorized`).
-  Test it with a fake `systemctl` and `busctl` on `PATH`
-  (tests/core_harness.py); never against the real user service.
+- **Lifecycle**: inspect only the `--lifecycle-authorized` user unit. Read
+  `LoadState`, `ActiveState`, `UnitFileState`, `FragmentPath`, `MainPID` and
+  `InvocationID` with `systemctl --user show` to identify its state and
+  recheck it after a match. Read the unit's `ExecStart`, `Environment`,
+  `EnvironmentFiles` and `UnsetEnvironment` with `busctl --user get-property`
+  to preserve argument boundaries and reject indirect directory settings.
+- For a running unit, pin its same-user `/proc/<MainPID>` directory, match
+  `exe` and `cmdline` to the installed executable and unit argv, then read
+  `environ` for the invocation ID and directory variables. Read at most
+  64 KiB per proc file plus one overflow byte. For a stopped unit's default
+  path, read the user manager's `Environment` over the bus and overlay the
+  unit's values. Run the matching `syncthing paths` with a cleared
+  environment containing only `HOME`, `XDG_CONFIG_HOME`, `XDG_STATE_HOME`,
+  `XDG_DATA_HOME`, `STCONFDIR`, `STHOMEDIR` and `STDATADIR` as applicable.
+  Keep environment contents out of diagnostics and deny control on uncertainty.
+- Run only `systemctl --user start|stop <unit>` for a matched, authorized
+  action. Test with the fake manager and owned process in
+  `tests/core_harness.py`; never act on the real user service.
 - Keep every bound (timeouts, output caps, list limits, string lengths) on
   purpose; no async runtime; same system tools with the same argv.
 - **Binaries come only from the plugin's build tool** (`kit/native/`), never by hand:

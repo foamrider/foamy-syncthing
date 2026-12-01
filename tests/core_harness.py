@@ -18,6 +18,7 @@ import subprocess
 import tempfile
 import threading
 import time
+import uuid
 from pathlib import Path
 
 import fake_syncthing
@@ -63,7 +64,9 @@ if args[:2] == ["--user", "show"]:
         if not arg.startswith("--property="):
             continue
         key = arg[len("--property="):]
-        value = state.get(key, "")
+        value = str(state.get(key, "")) if key == "MainPID" else state.get(key, "")
+        if key == "MainPID" and state["ActiveState"] in ("inactive", "failed"):
+            value = "0"
         if key == "ExecStart" and value:
             value = (
                 "{ path=" + value[0] + " ; argv[]=" + " ".join(value) + " ; ignore_errors=no ; "
@@ -107,6 +110,10 @@ if args == manager:
 if args != read or state.get("busctl") == "fail":
     print("Failed to get property ExecStart: private-Canary-847", file=sys.stderr)
     sys.exit(1)
+if state.pop("replace_during_bus_read", False):
+    state["InvocationID"] = "f" * 32
+    with open(os.environ["FAKE_SYSTEMCTL_STATE"], "w") as output:
+        json.dump(state, output)
 argv = state.get("ExecStart", [])
 commands = []
 if argv:
@@ -118,24 +125,50 @@ print(json.dumps({"type": "a(sb)", "data": state.get("EnvironmentFiles", [])}))
 print(json.dumps({"type": "as", "data": state.get("UnsetEnvironment", [])}))
 """
 
-SYNCTHING = r"""#!/usr/bin/python3 -I
-import json, os, sys
+# The Python executable stands in for a native syncthing. Its two subcommands
+# are scripts in the fixture cwd, so /proc exposes the real executable and argv.
+PATHS = r"""
+import json, os
+if "UNRELATED" in os.environ:
+    raise SystemExit(1)
 if "FAKE_CALLS" in os.environ:
     with open(os.environ["FAKE_CALLS"], "a") as log:
-        log.write(json.dumps(["syncthing"] + sys.argv[1:]) + "\n")
-if sys.argv[1:] == ["paths"]:
-    if "FAKE_SYNCTHING_CONFIG" in os.environ:
-        path = os.environ["FAKE_SYNCTHING_CONFIG"]
-    else:
-        if bool(os.environ.get("STCONFDIR")) != bool(os.environ.get("STDATADIR")):
-            sys.exit(1)
-        home = os.environ.get("STCONFDIR") or os.environ.get("STHOMEDIR")
-        if not home:
-            state = os.environ.get("XDG_STATE_HOME") or os.path.join(os.environ["HOME"], ".local/state")
-            home = os.path.join(state, "syncthing")
-        path = os.path.join(home, "config.xml")
-    print("Configuration file:\n\t" + path + "\n")
+        log.write(json.dumps(["syncthing", "paths"]) + "\n")
+if "FAKE_SYNCTHING_CONFIG" in os.environ:
+    path = os.environ["FAKE_SYNCTHING_CONFIG"]
+else:
+    if bool(os.environ.get("STCONFDIR")) != bool(os.environ.get("STDATADIR")):
+        raise SystemExit(1)
+    home = os.environ.get("STCONFDIR") or os.environ.get("STHOMEDIR")
+    if not home:
+        state = os.environ.get("XDG_STATE_HOME") or os.path.join(os.environ["HOME"], ".local/state")
+        home = os.path.join(state, "syncthing")
+    path = os.path.join(home, "config.xml")
+print("Configuration file:\n\t" + path + "\n")
 """
+
+
+def fake_unit_process(directory, binary, state, defaults):
+    """Give the manager a real, owned PID with its original launch environment."""
+    argv = state["ExecStart"]
+    state.update(MainPID=0, InvocationID=uuid.uuid4().hex)
+    if argv[:2] != ["/usr/bin/syncthing", "serve"]:
+        return None
+    environment = dict(defaults)
+    if "ManagerEnvironment" in state:
+        environment = dict(field.split("=", 1) for field in state["ManagerEnvironment"])
+    environment.update(field.split("=", 1) for field in state.get("Environment", []))
+    environment["INVOCATION_ID"] = state["InvocationID"]
+    (directory / "serve").write_text("import sys\nsys.stdin.buffer.read()\n")
+    process = subprocess.Popen(argv, executable=binary, cwd=directory, env=environment, stdin=subprocess.PIPE)
+    state["MainPID"] = process.pid
+    return process
+
+
+def finish_unit(process):
+    if process:
+        process.stdin.close()
+        process.wait(timeout=5)
 
 
 # Runs argv[3:] in the user, mount and network namespace `unshare -rmn` made
@@ -205,9 +238,12 @@ class Core:
         self.calls_path = self.home / "calls.jsonl"
         self.calls_path.touch()
         self.systemctl_path = self.home / "systemctl.json"
-        for name, source in (("systemctl", SYSTEMCTL), ("busctl", BUSCTL), ("syncthing", SYNCTHING)):
+        for name, source in (("systemctl", SYSTEMCTL), ("busctl", BUSCTL)):
             (self.bin / name).write_text(source)
             (self.bin / name).chmod(0o755)
+        (self.bin / "syncthing").symlink_to("/usr/bin/python3")
+        (self.home / "paths").write_text(PATHS)
+        self.unit_process = None
         self.config_dir = self.home / "state" / "syncthing"
         self.config_dir.mkdir(parents=True)
         self.config_path = self.config_dir / "config.xml"
@@ -223,7 +259,6 @@ class Core:
         self.syncthing.state["paths"]["config"] = str(self.config_path)
         if config:
             self.write_config(tls=tls, api_key=api_key, address=self.syncthing.address)
-        self.set_systemctl(systemctl or {})
         self.env = {
             "HOME": str(self.home),
             "XDG_CONFIG_HOME": str(self.home / "config"),
@@ -233,6 +268,7 @@ class Core:
             "FAKE_SYSTEMCTL_STATE": str(self.systemctl_path),
             "LANG": "C.UTF-8",
         }
+        self.set_systemctl(systemctl or {})
         self.flags = PLUGIN_FLAGS if flags is None else flags
         # An argv prefix the core runs under (silent_dns_prefix).
         self.wrapper = []
@@ -266,6 +302,9 @@ class Core:
             "Environment": ["STNORESTART=1"],
         }
         state.update(overrides)
+        finish_unit(self.unit_process)
+        defaults = {key: self.env[key] for key in ("HOME", "XDG_CONFIG_HOME", "XDG_STATE_HOME")}
+        self.unit_process = fake_unit_process(self.home, self.bin / "syncthing", state, defaults)
         self.systemctl_path.write_text(json.dumps(state))
 
     def systemctl_state(self):
@@ -385,5 +424,6 @@ class Core:
                 stream.close()
             except Exception:
                 pass
+        finish_unit(self.unit_process)
         self.syncthing.close()
         self.temp.cleanup()

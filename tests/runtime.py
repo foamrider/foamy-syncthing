@@ -60,6 +60,7 @@ Night (the host's theme), whose red reads on the hero band's wash but not
 under its glow, the folder problem's hero title reads on both.
 Requires ~/GitHub/Personal/foamy-kit (or FOAMY_KIT)."""
 
+import contextlib
 import json
 import os
 import platform
@@ -1914,6 +1915,7 @@ def run_live(host):
     asked)."""
     work = Path(tempfile.mkdtemp(prefix=f"foamy-syncthing-live-{host}-"))
     syncthing = None
+    unit_process = None
     try:
         plugin = prepare(work, real_core=True)
         runner = harness.Run(
@@ -1924,7 +1926,6 @@ def run_live(host):
             fakebin={
                 "systemctl": core_harness.SYSTEMCTL,
                 "busctl": core_harness.BUSCTL,
-                "syncthing": core_harness.SYNCTHING,
             },
         )
         home = Path(runner.env["HOME"])
@@ -1939,17 +1940,19 @@ def run_live(host):
             f"<apikey>{fake_syncthing.API_KEY}</apikey></gui></configuration>\n"
         )
         systemctl = work / "systemctl.json"
-        systemctl.write_text(
-            json.dumps(
-                {
-                    "LoadState": "loaded",
-                    "ActiveState": "active",
-                    "UnitFileState": "enabled",
-                    "FragmentPath": "/usr/lib/systemd/user/syncthing.service",
-                    "ExecStart": ["/usr/bin/syncthing", "serve", "--no-browser"],
-                }
-            )
-        )
+        binary = runner.base / "bin" / "syncthing"
+        binary.symlink_to("/usr/bin/python3")
+        unit = {
+            "LoadState": "loaded",
+            "ActiveState": "active",
+            "UnitFileState": "enabled",
+            "FragmentPath": "/usr/lib/systemd/user/syncthing.service",
+            "ExecStart": ["/usr/bin/syncthing", "serve", "--no-browser"],
+        }
+        defaults = {key: runner.env[key] for key in ("HOME", "XDG_STATE_HOME", "XDG_CONFIG_HOME")}
+        unit_process = core_harness.fake_unit_process(work, binary, unit, defaults)
+        (work / "paths").write_text(core_harness.PATHS)
+        systemctl.write_text(json.dumps(unit))
         for name in ("STCONFDIR", "STHOMEDIR"):
             runner.env.pop(name, None)
         runner.env.update(
@@ -1958,7 +1961,8 @@ def run_live(host):
                 "FAKE_SYSTEMCTL_STATE": str(systemctl),
             }
         )
-        runner.run(timeout=90)
+        with contextlib.chdir(work):
+            runner.run(timeout=90)
         lines = runner.log.splitlines()
         warnings = [line for line in lines if "WARN" in line and "/plugin/" in line and "/plugin/kit/" not in line]
         warnings += [f"FOAMY FAIL host command ran: {line}" for line in runner.host_commands()]
@@ -1972,6 +1976,7 @@ def run_live(host):
         print("\n".join(warnings + runner.failures() or lines[-30:]))
         return False
     finally:
+        core_harness.finish_unit(unit_process)
         if syncthing:
             syncthing.close()
         shutil.rmtree(work, ignore_errors=True)

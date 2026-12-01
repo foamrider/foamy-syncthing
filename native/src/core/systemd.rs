@@ -1,8 +1,9 @@
 //! One explicitly authorized systemd user unit (Syncshell
 //! `internal/systemduser`). Lifecycle probing reads unit state with
 //! `systemctl --user show` and execution properties with `busctl`. For a
-//! default directory it reads the manager environment and runs `syncthing
-//! paths` with only the effective directory variables. Each probe command
+//! running unit it checks the main process's executable, arguments and launch
+//! environment. For a stopped unit it uses the manager and unit environments.
+//! Only directory variables are passed to `syncthing paths`. Each probe command
 //! has a 3 s limit and 64 KiB of output. Only the unit explicitly authorized
 //! on the command line can receive `systemctl --user start|stop` (10 s).
 //! The unit's argv and environment come from the bus, not from `systemctl
@@ -14,9 +15,14 @@
 //! systemd expands `$NAME`, `${NAME}` and `$$` only when it starts the unit.
 
 use std::collections::BTreeMap;
+use std::fs::{self, File};
+use std::os::unix::fs::MetadataExt;
+use std::path::Path;
 use std::time::Duration;
 
 use foamy_helper::child::Bounded;
+use foamy_helper::io::read_limited;
+use rustix::fs::{AtFlags, Mode, OFlags, openat, statat};
 use serde::Deserialize;
 
 use super::gocompat::{base, clean, join};
@@ -85,6 +91,8 @@ fn show(unit: &str) -> Option<BTreeMap<String, String>> {
             "--property=ActiveState",
             "--property=UnitFileState",
             "--property=FragmentPath",
+            "--property=MainPID",
+            "--property=InvocationID",
         ])
         .timeout(SHOW_TIMEOUT)
         .max_output(MAX_SHOW_OUTPUT)
@@ -108,7 +116,7 @@ fn show(unit: &str) -> Option<BTreeMap<String, String>> {
 #[derive(Debug, Default, PartialEq)]
 struct Invocation {
     commands: Vec<(String, Vec<String>)>,
-    environment: Vec<String>,
+    environment: BTreeMap<String, String>,
     indirect_environment: bool,
 }
 
@@ -188,7 +196,7 @@ fn parse_invocation(stdout: &[u8]) -> Option<Invocation> {
             .into_iter()
             .map(|command| (command.0, command.1))
             .collect(),
-        environment: environment.data,
+        environment: directory_environment(environment.data.iter().map(String::as_bytes))?,
         indirect_environment: !files.data.is_empty()
             || unset
                 .data
@@ -221,13 +229,36 @@ pub fn probe(binding: &Binding, target: &Target, api_online: bool) -> Lifecycle 
         state.active_state.as_str(),
         "active" | "activating" | "reloading"
     );
-    if state.available {
-        match target_matches(
+    let stopped =
+        matches!(state.active_state.as_str(), "inactive" | "failed") && get("MainPID") == "0";
+    if state.available && (state.active || stopped) {
+        let matched = target_matches(
             binding,
             target,
-            || invocation(&binding.unit),
-            service_config_path,
-        ) {
+            || {
+                let mut unit = invocation(&binding.unit)?;
+                if state.active && !unit.indirect_environment {
+                    unit.environment =
+                        running_environment(get("MainPID"), get("InvocationID"), &unit)?;
+                }
+                Some(unit)
+            },
+            |program, data, environment| {
+                if stopped {
+                    let mut effective = manager_environment()?;
+                    effective.extend(environment.clone());
+                    service_config_path(program, data, &effective)
+                } else {
+                    service_config_path(program, data, environment)
+                }
+            },
+        );
+        // A restart or state transition during inspection invalidates the evidence.
+        let checked = match matched {
+            Some(true) => show(&binding.unit).map(|after| after == properties),
+            other => other,
+        };
+        match checked {
             Some(matched) => state.target_match = matched,
             None => state.error = "could not inspect authorized user service".into(),
         }
@@ -260,7 +291,7 @@ fn target_matches(
     binding: &Binding,
     target: &Target,
     invocation: impl FnOnce() -> Option<Invocation>,
-    default_path: impl FnOnce(&str, Option<&str>, &[String]) -> Option<String>,
+    default_path: impl FnOnce(&str, Option<&str>, &BTreeMap<String, String>) -> Option<String>,
 ) -> Option<bool> {
     if !target.local || target.config_path.is_empty() {
         return Some(false);
@@ -286,19 +317,18 @@ fn target_matches(
     {
         return Some(false);
     }
-    let mut directories = invocation
-        .environment
-        .iter()
-        .filter_map(|field| {
-            field
-                .strip_prefix("STCONFDIR=")
-                .or_else(|| field.strip_prefix("STHOMEDIR="))
-        })
+    let mut directories = ["STCONFDIR", "STHOMEDIR"]
+        .into_iter()
+        .filter_map(|key| invocation.environment.get(key))
         .peekable();
     let explicit_environment = directories.peek().is_some();
     if directories.any(|dir| !dir.starts_with('/') || join(&[dir, "config.xml"]) != selected) {
         return Some(false);
     }
+    // --data may supply the required counterpart to STCONFDIR.
+    let Ok(data) = directory_option(argv, &["--data", "-D"]) else {
+        return Some(false);
+    };
     match directory_option(argv, &["--config", "--home", "-C", "-H"]) {
         Ok(Some(dir)) => return Some(join(&[dir, "config.xml"]) == selected),
         Err(()) => return Some(false),
@@ -307,10 +337,6 @@ fn target_matches(
     if !explicit_environment && (!binding.config_path.is_empty() || !target.automatic) {
         return Some(false);
     }
-    // --data may supply the required counterpart to STCONFDIR.
-    let Ok(data) = directory_option(argv, &["--data", "-D"]) else {
-        return Some(false);
-    };
     Some(default_path(program, data, &invocation.environment)? == selected)
 }
 
@@ -326,10 +352,10 @@ fn directory_option<'a>(argv: &'a [String], flags: &[&str]) -> Result<Option<&'a
             };
             let value = if rest.is_empty() {
                 args.next().ok_or(())?.as_str()
-            } else if let Some(value) = rest.strip_prefix('=') {
-                value
             } else if flag.len() == 2 {
                 rest
+            } else if let Some(value) = rest.strip_prefix('=') {
+                value
             } else {
                 continue;
             };
@@ -356,17 +382,89 @@ fn config_variable(name: &str) -> bool {
     )
 }
 
-/// Ask the same installed binary for its default using only path-related
-/// variables from the user manager, overlaid with the unit's environment.
-fn service_config_path(
-    program: &str,
-    data_directory: Option<&str>,
-    unit_environment: &[String],
-) -> Option<String> {
-    let binary = super::gocompat::look_path("syncthing")?;
-    if std::fs::canonicalize(&binary).ok()? != std::fs::canonicalize(program).ok()? {
+/// Read one complete NUL-delimited proc file. A truncated last record cannot
+/// prove that a later directory override was absent.
+fn proc_records(dir: &File, name: &str) -> Option<Vec<u8>> {
+    let file = openat(dir, name, OFlags::RDONLY | OFlags::CLOEXEC, Mode::empty()).ok()?;
+    let mut bytes = read_limited(File::from(file), MAX_SHOW_OUTPUT as u64).ok()?;
+    (bytes.pop() == Some(0)).then_some(bytes)
+}
+
+/// Only inspect the authorized unit's same-user main process. Its executable
+/// and kernel argv must agree with ExecStart before we read its environment.
+fn running_environment(
+    pid: &str,
+    invocation_id: &str,
+    unit: &Invocation,
+) -> Option<BTreeMap<String, String>> {
+    let pid: u32 = pid.parse().ok()?;
+    let [(program, argv)] = unit.commands.as_slice() else {
+        return None;
+    };
+    if pid == 0
+        || invocation_id.len() != 32
+        || !invocation_id.bytes().all(|b| b.is_ascii_hexdigit())
+        || base(program) != "syncthing"
+    {
         return None;
     }
+    // Keep the directory open: PID reuse must not redirect later reads to a new process.
+    let dir = File::open(Path::new("/proc").join(pid.to_string())).ok()?;
+    if dir.metadata().ok()?.uid() != rustix::process::getuid().as_raw() {
+        return None;
+    }
+    let binary = super::gocompat::look_path("syncthing")?;
+    let installed = fs::metadata(binary).ok()?;
+    let configured = fs::metadata(program).ok()?;
+    let running = statat(&dir, "exe", AtFlags::empty()).ok()?;
+    let identity = (installed.dev(), installed.ino());
+    if identity != (configured.dev(), configured.ino())
+        || identity != (running.st_dev, running.st_ino)
+        || !proc_records(&dir, "cmdline")?
+            .split(|&b| b == 0)
+            .eq(argv.iter().map(String::as_bytes))
+    {
+        return None;
+    }
+    let bytes = proc_records(&dir, "environ")?;
+    let fields = bytes.split(|&b| b == 0);
+    let mut ids = fields
+        .clone()
+        .filter_map(|field| field.strip_prefix(b"INVOCATION_ID="));
+    if ids.next()? != invocation_id.as_bytes() || ids.next().is_some() {
+        return None;
+    }
+    directory_environment(fields)
+}
+
+/// Retain only the directory variables. Unrelated values can be non-UTF-8
+/// and must never reach the paths subprocess or a diagnostic.
+fn directory_environment<'a>(
+    entries: impl Iterator<Item = &'a [u8]>,
+) -> Option<BTreeMap<String, String>> {
+    let mut environment = BTreeMap::new();
+    for entry in entries {
+        let mut pair = entry.splitn(2, |&b| b == b'=');
+        let name = pair.next()?;
+        let value = pair.next()?;
+        let Ok(name) = std::str::from_utf8(name) else {
+            continue;
+        };
+        if config_variable(name) {
+            let value = std::str::from_utf8(value).ok()?;
+            if value.chars().any(char::is_control)
+                || environment
+                    .insert(name.to_owned(), value.to_owned())
+                    .is_some()
+            {
+                return None;
+            }
+        }
+    }
+    Some(environment)
+}
+
+fn manager_environment() -> Option<BTreeMap<String, String>> {
     let output = Bounded::new("busctl")
         .args([
             "--user",
@@ -388,20 +486,28 @@ fn service_config_path(
     if manager.signature != "as" {
         return None;
     }
-    let mut env = BTreeMap::new();
-    for entry in manager.data.iter().chain(unit_environment) {
-        let (name, value) = entry.split_once('=')?;
-        if config_variable(name) {
-            env.insert(name, value);
-        }
+    directory_environment(manager.data.iter().map(String::as_bytes))
+}
+
+/// Ask the installed unit binary for the default, with only directory variables.
+fn service_config_path(
+    program: &str,
+    data_directory: Option<&str>,
+    environment: &BTreeMap<String, String>,
+) -> Option<String> {
+    let binary = super::gocompat::look_path("syncthing")?;
+    if fs::canonicalize(&binary).ok()? != fs::canonicalize(program).ok()? {
+        return None;
     }
-    if !env.get("HOME")?.starts_with('/')
-        || env.values().any(|v| !v.is_empty() && !v.starts_with('/'))
+    if !environment.get("HOME")?.starts_with('/')
+        || environment
+            .values()
+            .any(|v| !v.is_empty() && !v.starts_with('/'))
     {
         return None;
     }
     let mut command = Bounded::new(binary).env_clear();
-    for (name, value) in env {
+    for (name, value) in environment {
         command = command.env(name, value);
     }
     if let Some(dir) = data_directory {
@@ -452,7 +558,7 @@ mod tests {
             (vec!["syncthing", "serve", "--home", "/d"], Ok(Some("/d"))),
             (vec!["syncthing", "--config=/d/"], Ok(Some("/d/"))),
             (vec!["syncthing", "-C/d"], Ok(Some("/d"))),
-            (vec!["syncthing", "-H=/d"], Ok(Some("/d"))),
+            (vec!["syncthing", "-H=/d"], Err(())),
             (vec!["syncthing", "-H", "/d"], Ok(Some("/d"))),
             (
                 vec!["syncthing", "--home", "/srv/My Sync", "--no-browser"],
@@ -489,7 +595,7 @@ mod tests {
         assert_eq!(
             parse_invocation(reply.as_bytes()),
             Some(Invocation {
-                environment: lists(&[&["STHOMEDIR=/srv/My Sync"]]).remove(0),
+                environment: BTreeMap::from([("STHOMEDIR".into(), "/srv/My Sync".into())]),
                 ..command(&["/usr/bin/syncthing", "serve", "--home", "/srv/My Sync"])
             })
         );

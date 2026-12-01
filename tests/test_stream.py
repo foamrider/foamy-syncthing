@@ -27,6 +27,8 @@ SHOW = [
     "--property=ActiveState",
     "--property=UnitFileState",
     "--property=FragmentPath",
+    "--property=MainPID",
+    "--property=InvocationID",
 ]
 # The unit's argv and environment, every argument whole.
 BUSCTL = [
@@ -690,6 +692,82 @@ class LifecycleTests(CoreTest):
         self.assertFalse([c for c in core.calls() if c[0] == "systemctl" and c != SHOW])
         core.request("shutdown", "4")
         core.finish()
+
+    def test_short_equals_directory_is_relative(self):
+        core, _ = self.folder_core()
+        core.ready()
+        home = str(core.config_dir)
+        argv = ["/usr/bin/syncthing", "serve"]
+        for flags, expected in [
+            (["-H=" + home], EXTERNAL),
+            (["-H", home], MANAGED),
+            (["-C=" + home], EXTERNAL),
+            (["-H" + home], MANAGED),
+            (["-C", home, "-D=" + home], EXTERNAL),
+            (["--home=" + home], MANAGED),
+        ]:
+            core.set_systemctl({"ExecStart": argv + flags})
+            core.request("refresh", str(flags))
+            self.assertEqual(controls(core.latest_state()["lifecycle"]), expected, flags)
+
+    def test_changed_manager_environment_cannot_authorize_stop(self):
+        core = self.core(start=False)
+        manager = ["HOME=" + str(core.home), "STHOMEDIR=/srv/other", "UNRELATED=private-Canary-847"]
+        core.set_systemctl({"ManagerEnvironment": manager})
+        core.start()
+        self.assertEqual(controls(core.ready()["state"]["lifecycle"]), EXTERNAL)
+        # Only the manager changes. The running daemon keeps its launch environment.
+        state = core.systemctl_state()
+        state["ManagerEnvironment"] = [f"HOME={core.home}", f"STHOMEDIR={core.config_dir}"]
+        core.systemctl_path.write_text(json.dumps(state))
+        result = core.action("lifecycle.stop", "changed")
+        self.assertEqual(result.get("error", {}).get("code"), "lifecycle_forbidden", result)
+        self.assertFalse([c for c in core.calls() if c[:3] == ["systemctl", "--user", "stop"]])
+        core.request("shutdown", "done")
+        core.finish()
+        self.assertNotIn(b"Canary", core.raw + core.stderr)
+
+    def test_running_default_survives_a_change_to_the_next_launch(self):
+        core = self.core(start=False)
+        launch = [f"HOME={core.home}", f"XDG_STATE_HOME={core.home / 'state'}", "UNRELATED=private-Canary-847"]
+        core.set_systemctl({"ManagerEnvironment": launch})
+        core.start()
+        self.assertEqual(controls(core.ready()["state"]["lifecycle"]), MANAGED)
+        state = core.systemctl_state()
+        state["ManagerEnvironment"] = [f"HOME={core.home}", "STHOMEDIR=/srv/other"]
+        core.systemctl_path.write_text(json.dumps(state))
+        core.request("refresh", "next-home")
+        self.assertEqual(controls(core.latest_state()["lifecycle"]), MANAGED)
+        self.assertNotIn(MANAGER, core.calls())
+        core.request("shutdown", "done")
+        core.finish()
+        self.assertNotIn(b"Canary", core.raw + core.stderr)
+
+    def test_missing_or_oversized_process_evidence_forbids_control(self):
+        core, _ = self.folder_core()
+        self.assertEqual(controls(core.ready()["state"]["lifecycle"]), MANAGED)
+        for mode in ("exited", "oversized"):
+            if mode == "exited":
+                core.unit_process.stdin.close()
+                core.unit_process.wait(timeout=5)
+            else:
+                core.set_systemctl({"ManagerEnvironment": [f"HOME={core.home}", "UNRELATED=" + "x" * (64 << 10)]})
+                state = core.systemctl_state()
+                del state["ManagerEnvironment"]
+                core.systemctl_path.write_text(json.dumps(state))
+            result = core.action("lifecycle.stop", mode)
+            self.assertEqual(result.get("error", {}).get("code"), "lifecycle_forbidden", (mode, result))
+        self.assertFalse([c for c in core.calls() if c[:3] == ["systemctl", "--user", "stop"]])
+
+    def test_replaced_service_during_action_probe_forbids_stop(self):
+        core, _ = self.folder_core()
+        self.assertEqual(controls(core.ready()["state"]["lifecycle"]), MANAGED)
+        state = core.systemctl_state()
+        state["replace_during_bus_read"] = True
+        core.systemctl_path.write_text(json.dumps(state))
+        result = core.action("lifecycle.stop", "replace")
+        self.assertEqual(result.get("error", {}).get("code"), "lifecycle_forbidden", result)
+        self.assertFalse([c for c in core.calls() if c[:3] == ["systemctl", "--user", "stop"]])
 
     def home_core(self, name):
         """A core, not started yet, whose Syncthing home is `name` in its
