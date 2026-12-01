@@ -372,7 +372,10 @@ impl Session {
     /// `systemctl --user start|stop` of the bound unit, then up to 10 s of
     /// refreshes (every 200 ms) until the unit reaches the state.
     fn lifecycle_action(&self, name: &str) -> ActionResult {
-        let published = self.refresh().0;
+        let before = Instant::now() + Duration::from_secs(10);
+        let Some((published, original)) = self.verify_lifecycle(before) else {
+            return lifecycle_timeout();
+        };
         let state = &published.state.lifecycle;
         if !state.authorized || !state.target_match {
             return rejected(
@@ -400,26 +403,63 @@ impl Session {
         }
         let deadline = Instant::now() + Duration::from_secs(10);
         loop {
-            let published = self.refresh().0;
-            if lifecycle_reached(name, &published) {
-                return ActionResult::ok();
-            }
-            if Instant::now() > deadline {
+            let Some((published, observed)) = self.verify_lifecycle(deadline) else {
+                return lifecycle_timeout();
+            };
+            let state = &published.state.lifecycle;
+            if observed.is_some() && observed != original || !state.available {
                 return rejected(
-                    "lifecycle_timeout",
-                    "user service did not reach the requested state",
+                    "lifecycle_failed",
+                    "could not verify the requested user service",
                 );
             }
-            thread::sleep(Duration::from_millis(200));
+            if original.is_some() && observed == original {
+                let reached = if name == "stop" {
+                    // Same loaded definition, stable inactive state, zero PID and the API is gone.
+                    state.active_state == "inactive" && !published.state.connection.healthy
+                } else {
+                    lifecycle_reached(name, &published)
+                };
+                if reached {
+                    return ActionResult::ok();
+                }
+            }
+            thread::sleep(
+                Duration::from_millis(200).min(deadline.saturating_duration_since(Instant::now())),
+            );
         }
     }
+    fn verify_lifecycle(
+        &self,
+        deadline: Instant,
+    ) -> Option<(Published, Option<systemd::Definition>)> {
+        while Instant::now() < deadline {
+            if let Some(published) = self.refresh_until(deadline) {
+                return (Instant::now() < deadline).then_some(published);
+            }
+            thread::sleep(
+                Duration::from_millis(20).min(deadline.saturating_duration_since(Instant::now())),
+            );
+        }
+        None
+    }
+}
+
+fn lifecycle_timeout() -> ActionResult {
+    rejected(
+        "lifecycle_timeout",
+        "user service did not reach the requested state",
+    )
 }
 
 fn lifecycle_reached(name: &str, published: &Published) -> bool {
     let state = &published.state.lifecycle;
+    if !state.can_control || !state.target_match || !state.available || !state.error.is_empty() {
+        return false;
+    }
     match name {
         "start" => state.active_state == "active",
-        "stop" => !state.active,
+        "stop" => state.active_state == "inactive" && state.can_start,
         _ => false,
     }
 }

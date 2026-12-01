@@ -13,6 +13,7 @@ import os
 import unittest
 import platform
 import queue
+import select
 import shutil
 import subprocess
 import tempfile
@@ -80,8 +81,10 @@ elif len(args) == 3 and args[0] == "--user" and args[1] in ("start", "stop"):
         print("Failed to " + args[1] + " unit: private-Canary-847", file=sys.stderr)
         sys.exit(1)
     state["ActiveState"] = "active" if args[1] == "start" else "inactive"
-    with open(path, "w") as output:
+    state.update(state.get("after_action", {}))
+    with open(path + ".new", "w") as output:
         json.dump(state, output)
+    os.replace(path + ".new", path)
 else:
     sys.exit(2)
 """
@@ -142,7 +145,8 @@ else:
     home = os.environ.get("STCONFDIR") or os.environ.get("STHOMEDIR")
     if not home:
         state = os.environ.get("XDG_STATE_HOME") or os.path.join(os.environ["HOME"], ".local/state")
-        home = os.path.join(state, "syncthing")
+        legacy = os.path.join(os.environ.get("XDG_CONFIG_HOME", os.path.join(os.environ["HOME"], ".config")), "syncthing")
+        home = legacy if os.path.isfile(os.path.join(legacy, "config.xml")) else os.path.join(state, "syncthing")
     path = os.path.join(home, "config.xml")
 print("Configuration file:\n\t" + path + "\n")
 """
@@ -159,8 +163,26 @@ def fake_unit_process(directory, binary, state, defaults):
         environment = dict(field.split("=", 1) for field in state["ManagerEnvironment"])
     environment.update(field.split("=", 1) for field in state.get("Environment", []))
     environment["INVOCATION_ID"] = state["InvocationID"]
-    (directory / "serve").write_text("import sys\nsys.stdin.buffer.read()\n")
-    process = subprocess.Popen(argv, executable=binary, cwd=directory, env=environment, stdin=subprocess.PIPE)
+    # Stock Syncthing's monitor starts the daemon that owns the exclusive data lock.
+    environment["FIXTURE_LOCK"] = str(directory / state.get("fixture_lock", "syncthing.lock"))
+    (directory / "serve").write_text(
+        "import fcntl, os, sys\n"
+        "child = os.fork()\n"
+        "if not child:\n"
+        "    with open(os.environ['FIXTURE_LOCK'], 'w') as lock:\n"
+        "        fcntl.flock(lock, fcntl.LOCK_EX)\n"
+        "        os.write(1, b'1')\n"
+        "        sys.stdin.buffer.read()\n"
+        "else:\n"
+        "    os.waitpid(child, 0)\n"
+    )
+    process = subprocess.Popen(
+        argv, executable=binary, cwd=directory, env=environment, stdin=subprocess.PIPE, stdout=subprocess.PIPE
+    )
+    with process.stdout:
+        if not select.select([process.stdout], [], [], 5)[0] or process.stdout.read(1) != b"1":
+            finish_unit(process)
+            raise RuntimeError("fixture daemon did not acquire its lock")
     state["MainPID"] = process.pid
     return process
 
@@ -256,7 +278,7 @@ class Core:
         self.syncthing = fake_syncthing.FakeSyncthing(
             self.home, tls=certificate, unix=str(self.home / unix_socket) if unix_socket else None
         )
-        self.syncthing.state["paths"]["config"] = str(self.config_path)
+        self.syncthing.state["paths"].update(config=str(self.config_path), lockFile=str(self.home / "syncthing.lock"))
         if config:
             self.write_config(tls=tls, api_key=api_key, address=self.syncthing.address)
         self.env = {
@@ -305,7 +327,9 @@ class Core:
         finish_unit(self.unit_process)
         defaults = {key: self.env[key] for key in ("HOME", "XDG_CONFIG_HOME", "XDG_STATE_HOME")}
         self.unit_process = fake_unit_process(self.home, self.bin / "syncthing", state, defaults)
-        self.systemctl_path.write_text(json.dumps(state))
+        tmp = self.systemctl_path.with_suffix(".tmp")
+        tmp.write_text(json.dumps(state))
+        tmp.replace(self.systemctl_path)
 
     def systemctl_state(self):
         return json.loads(self.systemctl_path.read_text())

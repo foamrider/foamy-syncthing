@@ -6,6 +6,7 @@
 
 use std::collections::BTreeMap;
 use std::fmt;
+use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use serde::de::{DeserializeOwned, Deserializer};
@@ -144,9 +145,11 @@ impl fmt::Debug for ApiKey {
     }
 }
 
+#[derive(Clone)]
 pub struct Client {
-    transport: Transport,
-    api_key: ApiKey,
+    transport: Arc<Transport>,
+    api_key: Arc<ApiKey>,
+    deadline: Option<Instant>,
     /// `http` or `https`, for same-origin redirect checks.
     scheme: &'static str,
     /// The sanitized target endpoint (`http://…`, `https://…`, `unix://…`).
@@ -312,6 +315,10 @@ pub struct GuiConfig {
 
 #[derive(Deserialize, Default)]
 pub struct SystemPaths {
+    #[serde(default, deserialize_with = "nullable")]
+    pub config: String,
+    #[serde(rename = "lockFile", default, deserialize_with = "nullable")]
+    pub lock_file: String,
     #[serde(rename = "guiAssets", default, deserialize_with = "nullable")]
     pub gui_assets: String,
 }
@@ -378,10 +385,19 @@ impl Client {
         endpoint: String,
     ) -> Client {
         Client {
-            transport,
-            api_key,
+            transport: transport.into(),
+            api_key: api_key.into(),
+            deadline: None,
             scheme,
             endpoint,
+        }
+    }
+
+    /// Verification shares the connection pool and key but has one deadline across all reads.
+    pub fn until(&self, deadline: Instant) -> Self {
+        Self {
+            deadline: Some(deadline),
+            ..self.clone()
         }
     }
 
@@ -423,7 +439,13 @@ impl Client {
             if authenticated {
                 headers.push(("X-API-Key", &self.api_key.0));
             }
-            let left = budget.take()?;
+            let mut left = budget.take()?;
+            if let Some(deadline) = self.deadline {
+                left = left.min(deadline.saturating_duration_since(Instant::now()));
+                if left.is_zero() {
+                    return Err(Error::new(Code::Timeout, "request timed out"));
+                }
+            }
             let response = self
                 .transport
                 .request(

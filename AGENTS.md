@@ -51,6 +51,13 @@ rules a change must keep.
   environment containing only `HOME`, `XDG_CONFIG_HOME`, `XDG_STATE_HOME`,
   `XDG_DATA_HOME`, `STCONFDIR`, `STHOMEDIR` and `STDATADIR` as applicable.
   Keep environment contents out of diagnostics and deny control on uncertainty.
+- Verify the running daemon's default config with authenticated
+  `/rest/system/paths`. Match its data lock to an exclusive flock in
+  `/proc/locks` (512 KiB limit), then check the owner's process identity
+  against the unit or its direct Syncthing child. During an API outage,
+  reuse that evidence only while the invocation and lock owner still match.
+- Confirm the matched running invocation after Start and an inspected
+  inactive state after Stop.
 - Run only `systemctl --user start|stop <unit>` for a matched, authorized
   action. Test with the fake manager and owned process in
   `tests/core_harness.py`; never act on the real user service.

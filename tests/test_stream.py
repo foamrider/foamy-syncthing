@@ -6,6 +6,7 @@ service."""
 
 import json
 import sys
+import threading
 import time
 import unittest
 from pathlib import Path
@@ -14,7 +15,7 @@ from urllib.parse import parse_qs, quote, urlsplit
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 
 import fake_syncthing  # noqa: E402
-from core_harness import Core, PLUGIN_FLAGS, UNIT, silent_dns_prefix  # noqa: E402
+from core_harness import Core, PLUGIN_FLAGS, UNIT, finish_unit, silent_dns_prefix  # noqa: E402
 from fake_syncthing import API_KEY, LOCAL_ID, OTHER_ID, PEER_ID  # noqa: E402
 
 SHOW = [
@@ -619,8 +620,22 @@ class LifecycleTests(CoreTest):
     def test_stop_and_start_run_the_exact_unit(self):
         core, _ = self.folder_core()
         core.ready()
-        # Syncthing stops with its service.
-        core.syncthing.down = lambda: core.systemctl_state()["ActiveState"] != "active"
+        # Start a new owned monitor and lock holder on the next launch. Concurrent
+        # API requests must see the same transition in this fixture.
+        previous = core.unit_process
+        transition = threading.Lock()
+
+        def service_down():
+            with transition:
+                if core.systemctl_state()["ActiveState"] != "active":
+                    finish_unit(core.unit_process)
+                    core.unit_process = None
+                    return True
+                if core.unit_process is None:
+                    core.set_systemctl({})
+                return False
+
+        core.syncthing.down = service_down
         result = core.action("lifecycle.stop", "1")
         self.assertTrue(result["ok"], result)
         self.assertEqual(core.systemctl_state()["ActiveState"], "inactive")
@@ -632,6 +647,8 @@ class LifecycleTests(CoreTest):
         result = core.action("lifecycle.start", "3")
         self.assertTrue(result["ok"], result)
         self.assertTrue(core.latest_state()["connection"]["online"])
+        self.assertIsNotNone(previous.poll())
+        self.assertNotEqual(core.unit_process.pid, previous.pid)
         self.assertEqual(core.latest_state()["lifecycle"]["classification"], "managed")
         # Already in the requested state: nothing runs.
         self.assertTrue(core.action("lifecycle.start", "2")["ok"])
@@ -743,6 +760,94 @@ class LifecycleTests(CoreTest):
         core.finish()
         self.assertNotIn(b"Canary", core.raw + core.stderr)
 
+    def test_restored_legacy_config_does_not_select_another_running_daemon(self):
+        core = self.core(start=False)
+        legacy = core.home / "config" / "syncthing"
+        legacy.mkdir(parents=True)
+        restored = legacy / "config.xml"
+        restored.write_bytes(core.config_path.read_bytes())
+        core.env["FAKE_SYNCTHING_CONFIG"] = str(restored)
+        core.start()
+        self.assertEqual(controls(core.ready()["state"]["lifecycle"]), EXTERNAL)
+        result = core.action("lifecycle.stop", "restored")
+        self.assertEqual(result["error"]["code"], "lifecycle_forbidden")
+        core.syncthing.down = lambda: True
+        self.assertFalse(core.action("lifecycle.stop", "offline")["ok"])
+        self.assertNotIn(["systemctl", "--user", "stop", UNIT], core.calls())
+
+    def test_stop_running_default_even_if_next_start_would_select_restored_config(self):
+        core, _ = self.folder_core()
+        self.assertEqual(controls(core.ready()["state"]["lifecycle"]), MANAGED)
+        legacy = core.home / "config" / "syncthing"
+        legacy.mkdir(parents=True)
+        (legacy / "config.xml").write_bytes(core.config_path.read_bytes())
+        core.syncthing.down = lambda: core.systemctl_state()["ActiveState"] != "active"
+        result = core.action("lifecycle.stop", "original")
+        self.assertTrue(result["ok"], result)
+        self.assertIn(["systemctl", "--user", "stop", UNIT], core.calls())
+        self.assertFalse(core.latest_state()["lifecycle"]["canStart"])
+
+    def test_another_daemon_answering_with_matching_paths_is_external(self):
+        core, _ = self.folder_core()
+        self.assertEqual(controls(core.ready()["state"]["lifecycle"]), MANAGED)
+        # The endpoint reports a different daemon's real, exclusively held lock.
+        other = self.core(start=False)
+        core.syncthing.state["paths"]["lockFile"] = str(other.home / "syncthing.lock")
+        result = core.action("lifecycle.stop", "wrong-daemon")
+        self.assertEqual(result.get("error", {}).get("code"), "lifecycle_forbidden", result)
+        self.assertNotIn(["systemctl", "--user", "stop", UNIT], core.calls())
+
+    def test_stopped_unit_requires_an_installed_daemon_invocation(self):
+        core = self.core(start=False)
+        core.syncthing.down = lambda: True
+        core.start()
+        core.ready()
+        home = str(core.config_dir)
+        for index, args in enumerate(
+            (
+                ["/usr/bin/syncthing", "paths", "--home", home],
+                [str(core.home / "missing/syncthing"), "serve", "--home", home],
+                ["/usr/bin/syncthing", "--home", home, "paths"],
+                ["/usr/bin/syncthing", "serve", "--home", home, "--version"],
+                ["/usr/bin/syncthing", "serve", "--home", home, "--invalid-option"],
+                ["/usr/bin/syncthing", "serve", "--home", home, "--data", home],
+            )
+        ):
+            with self.subTest(args=args):
+                core.set_systemctl({"ActiveState": "inactive", "ExecStart": args})
+                result = core.action("lifecycle.start", str(index))
+                self.assertEqual(result.get("error", {}).get("code"), "lifecycle_forbidden", result)
+        self.assertNotIn(["systemctl", "--user", "start", UNIT], core.calls())
+        for mode in ([], ["serve"]):
+            core.set_systemctl(
+                {
+                    "ActiveState": "inactive",
+                    "ExecStart": ["/usr/bin/syncthing", *mode, "--home", home, "--log-level=INFO", "--no-browser"],
+                }
+            )
+            core.request("refresh", str(mode))
+            self.assertTrue(core.latest_state()["lifecycle"]["canStart"])
+
+    def test_completed_action_must_observe_the_requested_service(self):
+        for action, after in (
+            ("start", {"InvocationID": "e" * 32}),
+            ("stop", {"LoadState": "not-found"}),
+            ("stop", {"ActiveState": "deactivating"}),
+            ("stop", {"fail": True}),
+            ("stop", {"busctl": "hang"}),
+            ("stop", {"FragmentPath": "/other/syncthing.service"}),
+            ("stop", {"ExecStart": ["/usr/bin/syncthing", "serve", "--home=/srv/elsewhere"]}),
+        ):
+            with self.subTest(action=action, after=after):
+                initial = "inactive" if action == "start" else "active"
+                core = self.core(start=False, systemctl={"ActiveState": initial, "after_action": after})
+                core.syncthing.down = lambda c=core: c.systemctl_state()["ActiveState"] != "active"
+                core.start()
+                core.ready()
+                result = core.action("lifecycle." + action, "verify", timeout=14)
+                self.assertFalse(result["ok"], (action, after, result))
+                self.assertIn(["systemctl", "--user", action, UNIT], core.calls())
+
     def test_missing_or_oversized_process_evidence_forbids_control(self):
         core, _ = self.folder_core()
         self.assertEqual(controls(core.ready()["state"]["lifecycle"]), MANAGED)
@@ -776,6 +881,7 @@ class LifecycleTests(CoreTest):
         home = core.home / name
         home.mkdir()
         core.config_path.rename(home / "config.xml")
+        core.syncthing.state["paths"]["config"] = str(home / "config.xml")
         core.env["STHOMEDIR"] = str(home)
         return core, home
 
@@ -824,7 +930,7 @@ class LifecycleTests(CoreTest):
         self.assert_unit_controls(
             core,
             [
-                ({}, EXTERNAL),
+                ({"fixture_lock": "other-daemon.lock"}, EXTERNAL),
                 ({"ManagerEnvironment": [f"HOME={core.home}", f"STCONFDIR={home}", f"STDATADIR={home}"]}, MANAGED),
                 ({"ManagerEnvironment": [f"HOME={core.home}", "STCONFDIR=/srv/other"]}, EXTERNAL),
                 ({"ExecStart": argv}, MANAGED),
@@ -838,7 +944,7 @@ class LifecycleTests(CoreTest):
                     },
                     MANAGED,
                 ),
-                ({}, EXTERNAL),
+                ({"fixture_lock": "other-daemon.lock"}, EXTERNAL),
                 ({"Environment": [f"STHOMEDIR={home}"], "UnsetEnvironment": ["TMPDIR"]}, MANAGED),
                 ({"Environment": [f"STHOMEDIR={home}"], "UnsetEnvironment": ["STHOMEDIR"]}, EXTERNAL),
                 ({"Environment": [f"STHOMEDIR={home}"]}, MANAGED),
@@ -958,13 +1064,26 @@ class LifecycleTests(CoreTest):
         core.request("shutdown", "3")
         core.finish()
 
-    def test_an_active_unit_without_its_api_can_still_be_controlled(self):
+    def test_offline_default_needs_verified_identity_but_explicit_home_can_stop(self):
         core = self.core(start=False)
         core.syncthing.down = lambda: True
         core.start()
         state = core.ready()["state"]
         self.assertFalse(state["connection"]["online"])
-        self.assertEqual(controls(state["lifecycle"]), ("unit-active-api-unavailable", True, False))
+        self.assertFalse(state["lifecycle"]["canControl"])
+        self.assertFalse(core.action("lifecycle.stop", "unverified")["ok"])
+        core.syncthing.down = None
+        core.request("refresh", "verified")
+        self.assertEqual(controls(core.latest_state()["lifecycle"]), MANAGED)
+        core.syncthing.down = lambda: True
+        core.request("refresh", "outage")
+        self.assertTrue(core.latest_state()["lifecycle"]["canControl"])
+        core.set_systemctl({})
+        core.request("refresh", "new-invocation")
+        self.assertFalse(core.latest_state()["lifecycle"]["canControl"])
+        core.set_systemctl({"ExecStart": ["/usr/bin/syncthing", "serve", "--home", str(core.config_dir)]})
+        core.request("refresh", "explicit")
+        self.assertTrue(core.latest_state()["lifecycle"]["canControl"])
         core.request("shutdown", "1")
         core.finish()
 

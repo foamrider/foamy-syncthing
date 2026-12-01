@@ -147,13 +147,13 @@ fn existing(paths: &[String]) -> Vec<String> {
 /// `syncthing paths` (3 s, 64 KiB): the line after "Configuration file:".
 fn syncthing_config_path() -> Option<String> {
     let binary = gocompat::look_path("syncthing")?;
-    config_path_from(Bounded::new(binary))
+    config_path_from(Bounded::new(binary), Duration::from_secs(3))
 }
 
-pub(super) fn config_path_from(command: Bounded) -> Option<String> {
+pub(super) fn config_path_from(command: Bounded, timeout: Duration) -> Option<String> {
     let output = command
         .arg("paths")
-        .timeout(Duration::from_secs(3))
+        .timeout(timeout)
         .max_output(MAX_PATHS_OUTPUT)
         .run()
         .ok()?;

@@ -1934,7 +1934,7 @@ def run_live(host):
         syncthing.state["folders"] = [fake_syncthing.folder(home / "Docs")]
         config = Path(runner.env["XDG_STATE_HOME"]) / "syncthing"
         config.mkdir(parents=True)
-        syncthing.state["paths"]["config"] = str(config / "config.xml")
+        syncthing.state["paths"].update(config=str(config / "config.xml"), lockFile=str(work / "syncthing.lock"))
         (config / "config.xml").write_text(
             f'<configuration><gui tls="false"><address>{syncthing.address}</address>'
             f"<apikey>{fake_syncthing.API_KEY}</apikey></gui></configuration>\n"

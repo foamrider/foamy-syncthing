@@ -51,7 +51,7 @@
 //! `--home`, `--config`, `STHOMEDIR` or `STCONFDIR` directory with a space
 //! matches its unit, and a unit for `/srv/Sync -archive` doesn't match a
 //! selected `/srv/Sync`. Only a unit whose `ExecStart` runs syncthing itself
-//! can match: one that runs it through a shell, env or a script gets no
+//! in explicit or default serve mode can match. A shell, env or a script gets no
 //! controls, since the core does not parse that command string, and so
 //! does one with a `$` in an argument, since systemd expands `$NAME`,
 //! `${NAME}` and `$$` only when it starts the unit.
@@ -99,14 +99,23 @@
 //!   `folder.suggest-id`, `folder.recheck-errors`, `lifecycle.start`,
 //!   `lifecycle.stop`; every other name is `unsupported_action`.
 //! - Children: `systemctl --user show <unit> --no-pager --property=LoadState
-//!   --property=ActiveState --property=UnitFileState --property=FragmentPath`
-//!   and `busctl --user --json=short get-property org.freedesktop.systemd1
+//!   --property=ActiveState --property=UnitFileState --property=FragmentPath
+//!   --property=MainPID --property=InvocationID` and
+//!   `busctl --user --json=short get-property org.freedesktop.systemd1
 //!   <unit object path> org.freedesktop.systemd1.Service ExecStart
-//!   Environment EnvironmentFiles UnsetEnvironment` (3 s each). Resolving a
-//!   default reads the manager's Environment and runs `syncthing paths` with
-//!   its directory variables and the unit's overrides. Discovery also uses
-//!   `syncthing paths`. Only the authorized unit can receive
-//!   `systemctl --user start|stop <unit>` (10 s). Each subprocess
+//!   Environment EnvironmentFiles UnsetEnvironment` (3 s each). A running
+//!   unit's same-user MainPID, executable and argv must match before reading
+//!   its invocation ID and directory variables from its pinned proc directory
+//!   (64 KiB per file). An authenticated `/rest/system/paths` response supplies
+//!   the running config and data lock. Its exclusive flock owner (from at most
+//!   512 KiB of `/proc/locks`) must be the unit process or its Syncthing child.
+//!   Offline, a default needs the previously verified invocation and lock owner;
+//!   explicit launch directories can identify a unit without the API. A stopped
+//!   unit uses the manager's Environment plus unit overrides to resolve its next
+//!   launch with `syncthing paths`. Discovery also uses `syncthing paths`.
+//!   Only the authorized unit can receive `systemctl --user start|stop <unit>`
+//!   (10 s). The core verifies the target before the command and polls for
+//!   a matched active or inactive unit afterward (10 s per phase). Each child
 //!   gets stdin `/dev/null`, its own process group (killed as a group on
 //!   timeout), death with this process, and its output captured, capped at
 //!   64 KiB and never shown.

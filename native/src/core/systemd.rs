@@ -3,7 +3,9 @@
 //! `systemctl --user show` and execution properties with `busctl`. For a
 //! running unit it checks the main process's executable, arguments and launch
 //! environment. For a stopped unit it uses the manager and unit environments.
-//! Only directory variables are passed to `syncthing paths`. Each probe command
+//! Running defaults use the authenticated config path and the exclusive lock
+//! held by the unit's daemon. Only directory variables are passed to
+//! `syncthing paths` to resolve a future launch. Each probe command
 //! has a 3 s limit and 64 KiB of output. Only the unit explicitly authorized
 //! on the command line can receive `systemctl --user start|stop` (10 s).
 //! The unit's argv and environment come from the bus, not from `systemctl
@@ -18,10 +20,11 @@ use std::collections::BTreeMap;
 use std::fs::{self, File};
 use std::os::unix::fs::MetadataExt;
 use std::path::Path;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
+use super::client::SystemPaths;
 use foamy_helper::child::Bounded;
-use foamy_helper::io::read_limited;
+use foamy_helper::io::{read_limited, read_limited_string};
 use rustix::fs::{AtFlags, Mode, OFlags, openat, statat};
 use serde::Deserialize;
 
@@ -80,7 +83,11 @@ pub fn apply(unit: &str, action: &str) -> Result<(), String> {
     Ok(())
 }
 
-fn show(unit: &str) -> Option<BTreeMap<String, String>> {
+fn probe_timeout(deadline: Instant) -> Duration {
+    SHOW_TIMEOUT.min(deadline.saturating_duration_since(Instant::now()))
+}
+
+fn show(unit: &str, deadline: Instant) -> Option<BTreeMap<String, String>> {
     let output = Bounded::new("systemctl")
         .args([
             "--user",
@@ -94,7 +101,7 @@ fn show(unit: &str) -> Option<BTreeMap<String, String>> {
             "--property=MainPID",
             "--property=InvocationID",
         ])
-        .timeout(SHOW_TIMEOUT)
+        .timeout(probe_timeout(deadline))
         .max_output(MAX_SHOW_OUTPUT)
         .run()
         .ok()?;
@@ -113,7 +120,7 @@ fn show(unit: &str) -> Option<BTreeMap<String, String>> {
 
 /// The unit's `ExecStart` commands, each the program systemd runs and its
 /// argv, and its `Environment` entries; every argument whole.
-#[derive(Debug, Default, PartialEq)]
+#[derive(Clone, Debug, Default, PartialEq)]
 struct Invocation {
     commands: Vec<(String, Vec<String>)>,
     environment: BTreeMap<String, String>,
@@ -121,7 +128,7 @@ struct Invocation {
 }
 
 /// The unit's invocation as systemd's bus holds it.
-fn invocation(unit: &str) -> Option<Invocation> {
+fn invocation(unit: &str, deadline: Instant) -> Option<Invocation> {
     let path = unit_object_path(unit);
     let output = Bounded::new("busctl")
         .args([
@@ -136,7 +143,7 @@ fn invocation(unit: &str) -> Option<Invocation> {
             "EnvironmentFiles",
             "UnsetEnvironment",
         ])
-        .timeout(SHOW_TIMEOUT)
+        .timeout(probe_timeout(deadline))
         .max_output(MAX_SHOW_OUTPUT)
         .run()
         .ok()?;
@@ -205,8 +212,38 @@ fn parse_invocation(stdout: &[u8]) -> Option<Invocation> {
     })
 }
 
+/// Only compare across one action. A stopped unit may resolve different default
+/// paths on its *next* launch even when the verified daemon just stopped cleanly.
+#[derive(Clone, PartialEq)]
+pub struct Definition {
+    fragment: String,
+    invocation: Invocation,
+}
+
+#[derive(Default)]
+pub struct Observation {
+    pub definition: Option<Definition>,
+    verified: Option<VerifiedDaemon>,
+    pub external: bool,
+}
+
+impl Observation {
+    pub fn distrust(&mut self) {
+        self.external = true;
+        self.verified = None;
+    }
+}
+
 /// Observes the unit after the API state is known.
-pub fn probe(binding: &Binding, target: &Target, api_online: bool) -> Lifecycle {
+pub fn probe(
+    binding: &Binding,
+    target: &Target,
+    api_online: bool,
+    paths: Option<&SystemPaths>,
+    observation: &mut Observation,
+    deadline: Instant,
+) -> Lifecycle {
+    observation.definition = None;
     let mut state = Lifecycle {
         kind: "systemd-user".into(),
         unit: binding.unit.clone(),
@@ -217,7 +254,7 @@ pub fn probe(binding: &Binding, target: &Target, api_online: bool) -> Lifecycle 
     if !binding.authorized || !valid_unit(&binding.unit) {
         return state;
     }
-    let Some(properties) = show(&binding.unit) else {
+    let Some(properties) = show(&binding.unit, deadline) else {
         state.error = "could not inspect authorized user service".into();
         return state;
     };
@@ -229,39 +266,95 @@ pub fn probe(binding: &Binding, target: &Target, api_online: bool) -> Lifecycle 
         state.active_state.as_str(),
         "active" | "activating" | "reloading"
     );
+    if state.active
+        && let Some(paths) = paths
+        && (!valid_api_path(&paths.config) || clean(&paths.config) != clean(&target.config_path))
+    {
+        // A different authenticated config is conclusive. Do not inspect the unit's process.
+        observation.verified = None;
+        return state;
+    }
     let stopped =
         matches!(state.active_state.as_str(), "inactive" | "failed") && get("MainPID") == "0";
     if state.available && (state.active || stopped) {
+        let mut identity = None;
+        let mut definition = None;
         let matched = target_matches(
             binding,
             target,
             || {
-                let mut unit = invocation(&binding.unit)?;
-                if state.active && !unit.indirect_environment {
+                let mut unit = invocation(&binding.unit, deadline)?;
+                let [(program, argv)] = unit.commands.as_slice() else {
+                    return None;
+                };
+                let installed = super::gocompat::look_path("syncthing")?;
+                if unit.indirect_environment
+                    || !daemon_mode(argv)
+                    || !Path::new(program).is_absolute()
+                    || !fs::metadata(&installed).ok()?.is_file()
+                    || fs::canonicalize(program).ok()? != fs::canonicalize(&installed).ok()?
+                {
+                    return None;
+                }
+                definition = Some(Definition {
+                    fragment: get("FragmentPath").into(),
+                    invocation: unit.clone(),
+                });
+                if state.active {
                     unit.environment =
                         running_environment(get("MainPID"), get("InvocationID"), &unit)?;
+                    identity = VerifiedDaemon::from_paths(
+                        paths,
+                        observation.verified.as_ref(),
+                        get("MainPID"),
+                        get("InvocationID"),
+                    );
+                    if (api_online || paths.is_some()) && identity.is_none() {
+                        return None;
+                    }
+                    // A default depends on files present at daemon startup. Only its authenticated
+                    // config and live lock can prove it. Explicit launch directories survive an outage.
+                    if identity.is_none() && !has_config_directory(argv, &unit.environment) {
+                        return None;
+                    }
+                } else {
+                    let mut effective = manager_environment(deadline)?;
+                    effective.extend(unit.environment);
+                    unit.environment = effective;
+                    if !valid_launch_directories(argv, &unit.environment) {
+                        return None;
+                    }
                 }
                 Some(unit)
             },
             |program, data, environment| {
-                if stopped {
-                    let mut effective = manager_environment()?;
-                    effective.extend(environment.clone());
-                    service_config_path(program, data, &effective)
+                if state.active
+                    && !["STCONFDIR", "STHOMEDIR"]
+                        .iter()
+                        .any(|key| environment.contains_key(*key))
+                {
+                    // A live, authenticated lock owner supplied this default.
+                    Some(clean(&target.config_path))
                 } else {
-                    service_config_path(program, data, environment)
+                    service_config_path(program, data, environment, deadline)
                 }
             },
         );
         // A restart or state transition during inspection invalidates the evidence.
-        let checked = match matched {
-            Some(true) => show(&binding.unit).map(|after| after == properties),
-            other => other,
-        };
-        match checked {
-            Some(matched) => state.target_match = matched,
-            None => state.error = "could not inspect authorized user service".into(),
+        if let Some(matched) = matched
+            && (!matched && !stopped
+                || show(&binding.unit, deadline).is_some_and(|after| after == properties))
+        {
+            state.target_match = matched;
+            if matched || stopped {
+                observation.definition = definition;
+            }
+        } else {
+            state.error = "could not inspect authorized user service".into();
         }
+        observation.verified = identity.filter(|_| state.target_match);
+    } else {
+        observation.verified = None;
     }
     if api_online && (!state.active || !state.target_match) {
         state.classification = "external".into();
@@ -369,6 +462,199 @@ fn directory_option<'a>(argv: &'a [String], flags: &[&str]) -> Result<Option<&'a
     Ok(directory)
 }
 
+/// Only daemon-mode arguments that we can parse unambiguously. In particular,
+/// a positional subcommand, --help or --version never starts the daemon.
+fn daemon_mode(argv: &[String]) -> bool {
+    let Some((_, rest)) = argv.split_first() else {
+        return false;
+    };
+    let mut args = rest.iter();
+    let mut serve = false;
+    let mut serve_flags = false;
+    while let Some(arg) = args.next() {
+        if arg == "serve" && !serve && !serve_flags {
+            serve = true;
+            continue;
+        }
+        let (flag, value) = arg
+            .split_once('=')
+            .map_or((arg.as_str(), None), |(f, v)| (f, Some(v)));
+        if matches!(flag, "--home" | "--config" | "--data" | "-H" | "-C" | "-D") {
+            if value.is_none() && !args.next().is_some_and(|v| v.starts_with('/')) {
+                return false;
+            }
+        } else if ["-H/", "-C/", "-D/"]
+            .iter()
+            .any(|prefix| arg.starts_with(prefix))
+        {
+            continue;
+        } else if matches!(
+            flag,
+            "--no-browser"
+                | "--no-restart"
+                | "--no-upgrade"
+                | "--no-port-probing"
+                | "--paused"
+                | "--unpaused"
+                | "--allow-newer-config"
+                | "--audit"
+                | "--log-format-level-string"
+                | "--no-log-format-level-string"
+                | "--log-format-level-syslog"
+                | "--no-log-format-level-syslog"
+                | "--debug-perf-stats"
+                | "--debug-profile-block"
+                | "--debug-profile-cpu"
+                | "--debug-profile-heap"
+                | "--debug-reset-delta-idxs"
+        ) {
+            if value.is_some_and(|v| !matches!(v, "true" | "false")) {
+                return false;
+            }
+            serve_flags = true;
+        } else {
+            let value = value.or_else(|| args.next().map(String::as_str));
+            let Some(value) = value else {
+                return false;
+            };
+            let valid = match flag {
+                "--log-max-old-files" | "--log-max-size" | "--logflags" => {
+                    value.parse::<i64>().is_ok()
+                }
+                "--log-level" => matches!(
+                    value.to_ascii_uppercase().as_str(),
+                    "DEBUG" | "INFO" | "WARN" | "ERROR"
+                ),
+                "--gui-address"
+                | "--log-file"
+                | "--logfile"
+                | "--auditfile"
+                | "--log-format-timestamp"
+                | "--debug-gui-assets-dir"
+                | "--debug-profiler-listen" => !value.starts_with('-') || value == "-",
+                _ => false,
+            };
+            if !valid {
+                return false;
+            }
+            serve_flags = true;
+        }
+    }
+    true
+}
+
+fn has_config_directory(argv: &[String], env: &BTreeMap<String, String>) -> bool {
+    matches!(
+        directory_option(argv, &["--home", "--config", "-C", "-H"]),
+        Ok(Some(_))
+    ) || ["STCONFDIR", "STHOMEDIR"]
+        .iter()
+        .any(|key| env.get(*key).is_some_and(|v| !v.is_empty()))
+}
+
+/// Syncthing requires both config and data, or just home. The manager supplies
+/// defaults for the next launch; command-line options override those defaults.
+fn valid_launch_directories(argv: &[String], env: &BTreeMap<String, String>) -> bool {
+    let present = |flags: &[&str], variable: &str| {
+        directory_option(argv, flags)
+            .map(|dir| dir.is_some() || env.get(variable).is_some_and(|v| !v.is_empty()))
+    };
+    matches!(
+        (
+            present(&["--home", "-H"], "STHOMEDIR"),
+            present(&["--config", "-C"], "STCONFDIR"),
+            present(&["--data", "-D"], "STDATADIR")
+        ),
+        (Ok(_), Ok(false), Ok(false)) | (Ok(false), Ok(true), Ok(true))
+    )
+}
+
+fn valid_api_path(path: &str) -> bool {
+    path.starts_with('/') && path.len() < 4096 && !path.chars().any(char::is_control)
+}
+
+/// The API reports its data lock. Linux identifies its exclusive flock owner,
+/// either MainPID or the Syncthing worker directly below the stock monitor.
+#[derive(PartialEq)]
+struct VerifiedDaemon {
+    invocation: String,
+    owner: u32,
+    started: u64,
+    lock_file: String,
+}
+
+impl VerifiedDaemon {
+    fn from_paths(
+        paths: Option<&SystemPaths>,
+        previous: Option<&Self>,
+        main_pid: &str,
+        invocation: &str,
+    ) -> Option<Self> {
+        if let Some(paths) = paths {
+            return Self::inspect(main_pid, invocation, &paths.lock_file);
+        }
+        // An outage cannot transfer a previously authenticated path to another worker.
+        let last = previous?;
+        if last.invocation != invocation {
+            return None;
+        }
+        let current = Self::inspect(main_pid, invocation, &last.lock_file)?;
+        (current == *last).then_some(current)
+    }
+
+    fn inspect(main_pid: &str, invocation: &str, lock_file: &str) -> Option<Self> {
+        if !valid_api_path(lock_file) || base(lock_file) != "syncthing.lock" {
+            return None;
+        }
+        let lock = fs::symlink_metadata(lock_file).ok()?;
+        if !lock.is_file() || lock.uid() != rustix::process::getuid().as_raw() {
+            return None;
+        }
+        let device_inode = format!(
+            "{:02x}:{:02x}:{}",
+            rustix::fs::major(lock.dev()),
+            rustix::fs::minor(lock.dev()),
+            lock.ino()
+        );
+        let locks = read_limited_string(File::open("/proc/locks").ok()?, 512 << 10).ok()?;
+        let owner = locks.lines().find_map(|line| {
+            let mut fields = line.split_ascii_whitespace().skip(1);
+            if !fields.by_ref().take(3).eq(["FLOCK", "ADVISORY", "WRITE"]) {
+                return None;
+            }
+            let pid = fields.next()?.parse::<u32>().ok()?;
+            (fields.eq([device_inode.as_str(), "0", "EOF"])).then_some(pid)
+        })?;
+        let dir = File::open(format!("/proc/{owner}")).ok()?;
+        let stat = openat(
+            &dir,
+            "stat",
+            OFlags::RDONLY | OFlags::CLOEXEC,
+            Mode::empty(),
+        )
+        .ok()?;
+        let stat = read_limited_string(File::from(stat), MAX_SHOW_OUTPUT as u64).ok()?;
+        // comm is parenthesized and can contain spaces or ')'. PPid and
+        // starttime (fields 4 and 22) identify the worker across PID reuse.
+        let mut fields = stat.rsplit_once(')')?.1.split_ascii_whitespace();
+        let parent = fields.nth(1)?;
+        let started = fields.nth(17)?.parse().ok()?;
+        if owner != main_pid.parse::<u32>().ok()? {
+            let exe = statat(&dir, "exe", AtFlags::empty()).ok()?;
+            let monitor = fs::metadata(format!("/proc/{main_pid}/exe")).ok()?;
+            if parent != main_pid || (exe.st_dev, exe.st_ino) != (monitor.dev(), monitor.ino()) {
+                return None;
+            }
+        }
+        Some(Self {
+            invocation: invocation.into(),
+            owner,
+            started,
+            lock_file: lock_file.into(),
+        })
+    }
+}
+
 fn config_variable(name: &str) -> bool {
     matches!(
         name,
@@ -464,7 +750,7 @@ fn directory_environment<'a>(
     Some(environment)
 }
 
-fn manager_environment() -> Option<BTreeMap<String, String>> {
+fn manager_environment(deadline: Instant) -> Option<BTreeMap<String, String>> {
     let output = Bounded::new("busctl")
         .args([
             "--user",
@@ -475,7 +761,7 @@ fn manager_environment() -> Option<BTreeMap<String, String>> {
             "org.freedesktop.systemd1.Manager",
             "Environment",
         ])
-        .timeout(SHOW_TIMEOUT)
+        .timeout(probe_timeout(deadline))
         .max_output(MAX_SHOW_OUTPUT)
         .run()
         .ok()?;
@@ -494,6 +780,7 @@ fn service_config_path(
     program: &str,
     data_directory: Option<&str>,
     environment: &BTreeMap<String, String>,
+    deadline: Instant,
 ) -> Option<String> {
     let binary = super::gocompat::look_path("syncthing")?;
     if fs::canonicalize(&binary).ok()? != fs::canonicalize(program).ok()? {
@@ -513,7 +800,7 @@ fn service_config_path(
     if let Some(dir) = data_directory {
         command = command.env("STDATADIR", dir);
     }
-    super::discovery::config_path_from(command)
+    super::discovery::config_path_from(command, probe_timeout(deadline))
 }
 
 #[cfg(test)]
