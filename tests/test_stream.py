@@ -695,16 +695,41 @@ class LifecycleTests(CoreTest):
             {"code": "lifecycle_forbidden", "message": "lifecycle binding does not apply to this target"},
         )
         # The unit's environment or a -H/-C/--config option names the directory.
-        for overrides, matches in [
-            ({"Environment": ["STHOMEDIR=" + str(core.config_dir)]}, True),
-            ({"ExecStart": ["/usr/bin/syncthing", "serve", "-H", "/srv/x"]}, False),
-            ({"ExecStart": ["/usr/bin/syncthing", "serve", "-C" + str(core.config_dir)]}, True),
-            ({"ExecStart": ["/usr/bin/syncthing", "serve", "--config", "/srv/x"]}, False),
-            ({"LoadState": "not-found"}, False),
-            ({"FragmentPath": ""}, False),
-        ]:
+        for index, (overrides, matches) in enumerate(
+            [
+                ({"Environment": ["STHOMEDIR=" + str(core.config_dir)]}, True),
+                ({"ExecStart": ["/usr/bin/syncthing", "serve", "-H", "/srv/x"]}, False),
+                (
+                    {
+                        "ExecStart": [
+                            "/usr/bin/syncthing",
+                            "serve",
+                            "-C" + str(core.config_dir),
+                            "--data",
+                            str(core.config_dir),
+                        ]
+                    },
+                    True,
+                ),
+                (
+                    {
+                        "ExecStart": [
+                            "/usr/bin/syncthing",
+                            "serve",
+                            "--config",
+                            "/srv/x",
+                            "--data",
+                            str(core.config_dir),
+                        ]
+                    },
+                    False,
+                ),
+                ({"LoadState": "not-found"}, False),
+                ({"FragmentPath": ""}, False),
+            ]
+        ):
             core.set_systemctl(overrides)
-            core.request("refresh", json.dumps(overrides))
+            self.assertTrue(core.request("refresh", f"config-{index}")["ok"], overrides)
             self.assertEqual(core.latest_state()["lifecycle"]["targetMatch"], matches, overrides)
         self.assertFalse([c for c in core.calls() if c[0] == "systemctl" and c != SHOW])
         core.request("shutdown", "4")
@@ -1035,7 +1060,7 @@ class LifecycleTests(CoreTest):
                 ),
                 ({"Environment": [f"STHOMEDIR={home}"]}, MANAGED),
                 (
-                    {"ExecStart": syncthing + ["${ARGS}"], "Environment": [f"ARGS=--home {home}"]},
+                    {"ExecStart": syncthing + ["${ARGS}"], "Environment": [f"ARGS=--home={home}"]},
                     EXTERNAL,
                 ),
                 ({"Environment": [f"STHOMEDIR={home}"]}, MANAGED),
