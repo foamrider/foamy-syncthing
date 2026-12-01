@@ -107,9 +107,12 @@
 //!   unit's same-user MainPID, executable and argv must match before reading
 //!   its invocation ID and directory variables from its pinned proc directory
 //!   (64 KiB per file). An authenticated `/rest/system/paths` response supplies
-//!   the running config and data lock. Its exclusive flock owner (from at most
-//!   512 KiB of `/proc/locks`) must be the unit process or its Syncthing child.
-//!   Offline, a default needs the previously verified invocation and lock owner;
+//!   the running config and data lock. At most 512 KiB of `/proc/locks` nominates
+//!   up to 16 lock owners. Only the pinned MainPID or its same-user direct child
+//!   with the same executable may supply `fd/<n>` and `fdinfo/<n>`. Within 4096
+//!   entries and eight 64 KiB fdinfo reads, match device/inode, mount and the
+//!   owner's exclusive whole-file flock. During a transport outage, a default
+//!   needs the same invocation, process start time, descriptor and pinned inode;
 //!   explicit launch directories can identify a unit without the API. A stopped
 //!   unit uses the manager's Environment plus unit overrides to resolve its next
 //!   launch with `syncthing paths`. Discovery also uses `syncthing paths`.

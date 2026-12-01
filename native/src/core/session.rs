@@ -106,7 +106,11 @@ impl Session {
         deadline: Instant,
     ) -> Option<(Published, Option<systemd::Definition>)> {
         let mut observation = self.refresh.try_lock().ok()?;
-        let client = self.client.until(deadline);
+        // Reserve time for systemd and the lock check even if an HTTP response stalls.
+        let now = Instant::now();
+        let client = self
+            .client
+            .until(now + deadline.saturating_duration_since(now) / 2);
         let (snapshot, _) = self.hydrate(&mut observation, &client, Some(deadline));
         Some((self.publish(snapshot), observation.definition.take()))
     }
@@ -139,52 +143,61 @@ impl Session {
             truncation: previous.truncation,
             ..Snapshot::default()
         };
-        if let Err(error) = client.health() {
-            *lock(&self.version) = None;
+        let failed = |mut snapshot: Snapshot,
+                      observation: &mut systemd::Observation,
+                      error: client::Error| {
             snapshot.connection.phase = "error".into();
             snapshot.connection.error = Some(public_error(&error));
-            snapshot.lifecycle = self.probe_lifecycle(observation, false, None, deadline);
-            return (snapshot, Some(error));
+            let local = self.probe_lifecycle(observation, false, None, deadline);
+            // Once health answered, control through an outage requires the previously
+            // authenticated owner. A stopped or explicitly configured replacement cannot qualify.
+            snapshot.lifecycle = if error.code.is_outage()
+                && (!snapshot.connection.healthy || observation.has_verified_daemon())
+            {
+                local
+            } else {
+                observation.distrust();
+                external(local)
+            };
+            (snapshot, Some(error))
+        };
+        if let Err(error) = client.health() {
+            *lock(&self.version) = None;
+            return failed(snapshot, observation, error);
         }
         snapshot.connection.healthy = true;
         let status = match client.status() {
             Ok(status) => status,
             Err(error) => {
                 *lock(&self.version) = None;
-                snapshot.connection.phase = "error".into();
-                snapshot.connection.error = Some(public_error(&error));
-                snapshot.lifecycle =
-                    external(self.probe_lifecycle(observation, false, None, deadline));
-                observation.distrust();
-                return (snapshot, Some(error));
+                return failed(snapshot, observation, error);
             }
         };
         snapshot.connection.authorized = true;
         if !self.expected_device_id.is_empty() && self.expected_device_id != status.my_id {
-            let error = client::Error::new(
-                Code::Identity,
-                "Syncthing device identity does not match the selected target",
+            return failed(
+                snapshot,
+                observation,
+                client::Error::new(
+                    Code::Identity,
+                    "Syncthing device identity does not match the selected target",
+                ),
             );
-            snapshot.connection.phase = "error".into();
-            snapshot.connection.error = Some(public_error(&error));
-            snapshot.lifecycle = external(self.probe_lifecycle(observation, false, None, deadline));
-            observation.distrust();
-            return (snapshot, Some(error));
         }
+        observation.check_device(&status.my_id);
         let hydrated = self.load_authenticated(client, &status);
+        if let Err(error) = &hydrated
+            && !error.code.is_outage()
+        {
+            return failed(snapshot, observation, error.clone());
+        }
         // Read the running paths and recheck the unit last, immediately before an action.
         let paths = match client.system_paths() {
             Ok(paths) => paths,
-            Err(error) => {
-                observation.distrust();
-                snapshot.connection.phase = "error".into();
-                snapshot.connection.error = Some(public_error(&error));
-                snapshot.lifecycle =
-                    external(self.probe_lifecycle(observation, true, None, deadline));
-                return (snapshot, Some(error));
-            }
+            Err(error) => return failed(snapshot, observation, error),
         };
-        snapshot.lifecycle = self.probe_lifecycle(observation, true, Some(&paths), deadline);
+        snapshot.lifecycle =
+            self.probe_lifecycle(observation, true, Some((&paths, &status.my_id)), deadline);
         observation.external = snapshot.lifecycle.classification == "external";
         let hydrated = match hydrated {
             Ok(hydrated) => hydrated,
@@ -285,7 +298,7 @@ impl Session {
         &self,
         observation: &mut systemd::Observation,
         online: bool,
-        paths: Option<&client::SystemPaths>,
+        paths: Option<(&client::SystemPaths, &str)>,
         deadline: Option<Instant>,
     ) -> Lifecycle {
         let state = systemd::probe(

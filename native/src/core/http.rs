@@ -68,7 +68,9 @@ pub enum Failure {
     Timeout,
     /// The host name did not resolve.
     Dns,
-    /// Anything else on the way (refused, reset, malformed reply).
+    /// The peer supplied invalid HTTP framing.
+    Malformed,
+    /// The connection failed (for example, refused or reset).
     Connection,
 }
 
@@ -230,6 +232,9 @@ fn io_failure(error: &io::Error) -> Failure {
         .is_some_and(|inner| inner.is::<rustls::Error>())
     {
         return Failure::Tls;
+    }
+    if error.kind() == io::ErrorKind::InvalidData {
+        return Failure::Malformed;
     }
     Failure::Connection
 }
@@ -618,14 +623,14 @@ impl Transport {
             read_chunked(&mut connection.reader, &mut body, max_body)
                 .map_err(|e| (io_failure(&e), true))?
         } else if let Some(length) = length {
-            let length = length.map_err(|_| (Failure::Connection, true))?;
+            let length = length.map_err(|_| (Failure::Malformed, true))?;
             let wanted = length.min(max_body as u64 + 1);
             (&mut connection.reader)
                 .take(wanted)
                 .read_to_end(&mut body)
                 .map_err(|e| (io_failure(&e), true))?;
             if (body.len() as u64) < wanted {
-                return Err((Failure::Connection, true));
+                return Err((Failure::Malformed, true));
             }
             body.len() as u64 == length
         } else {
@@ -667,24 +672,31 @@ fn read_head(reader: &mut BufReader<Stream>) -> Result<Head, (Failure, bool)> {
             .read_until(b'\n', &mut line)
             .map_err(|e| (io_failure(&e), answered))?;
         if read == 0 {
-            return Err((Failure::Connection, answered));
+            return Err((
+                if answered {
+                    Failure::Malformed
+                } else {
+                    Failure::Connection
+                },
+                answered,
+            ));
         }
         answered = true;
         total += read;
         if total > MAX_HEADER_BYTES || !line.ends_with(b"\n") {
-            return Err((Failure::Connection, true));
+            return Err((Failure::Malformed, true));
         }
         while line.last().is_some_and(|b| *b == b'\n' || *b == b'\r') {
             line.pop();
         }
-        String::from_utf8(line).map_err(|_| (Failure::Connection, true))
+        String::from_utf8(line).map_err(|_| (Failure::Malformed, true))
     };
     let status_line = next_line(reader)?;
     let mut parts = status_line.splitn(3, ' ');
     let version = parts.next().unwrap_or("");
     let status = parts.next().and_then(|code| code.parse::<u16>().ok());
     let (true, Some(status)) = (version.starts_with("HTTP/1."), status) else {
-        return Err((Failure::Connection, true));
+        return Err((Failure::Malformed, true));
     };
     let mut headers = Vec::new();
     loop {
@@ -693,7 +705,7 @@ fn read_head(reader: &mut BufReader<Stream>) -> Result<Head, (Failure, bool)> {
             break;
         }
         let Some((name, value)) = line.split_once(':') else {
-            return Err((Failure::Connection, true));
+            return Err((Failure::Malformed, true));
         };
         headers.push((name.trim().to_string(), value.trim().to_string()));
     }
@@ -710,7 +722,7 @@ fn read_head(reader: &mut BufReader<Stream>) -> Result<Head, (Failure, bool)> {
 /// Decodes a chunked body into `body` (at most `max + 1` bytes kept);
 /// true when the terminating chunk and trailers were read.
 fn read_chunked<R: BufRead>(reader: &mut R, body: &mut Vec<u8>, max: usize) -> io::Result<bool> {
-    let invalid = || io::Error::new(io::ErrorKind::UnexpectedEof, "bad chunk");
+    let invalid = || io::Error::new(io::ErrorKind::InvalidData, "bad chunk");
     let mut overhead = 0usize;
     loop {
         let mut line = Vec::new();
@@ -1178,7 +1190,7 @@ mod tests {
     }
 
     #[test]
-    fn a_malformed_or_oversized_reply_is_a_connection_failure() {
+    fn malformed_or_oversized_replies_are_distinct_from_disconnects() {
         let mut huge = b"HTTP/1.1 200 OK\r\nX-Padding: ".to_vec();
         huge.resize(huge.len() + MAX_HEADER_BYTES, b'a');
         huge.extend_from_slice(b"\r\n\r\n");
@@ -1218,8 +1230,8 @@ mod tests {
                 1024,
             );
             assert!(
-                matches!(result, Err(Failure::Connection)),
-                "{name} must be a connection failure, got {:?}",
+                matches!(result, Err(Failure::Malformed)),
+                "{name} must be a malformed response, got {:?}",
                 result.err()
             );
         }

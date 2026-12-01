@@ -465,7 +465,10 @@ fn lifecycle_reached(name: &str, published: &Published) -> bool {
 }
 
 fn ambiguous(error: &client::Error) -> bool {
-    matches!(error.code, Code::Connection | Code::Timeout)
+    matches!(
+        error.code,
+        Code::Disconnected | Code::Connection | Code::Timeout
+    )
 }
 
 /// `selectFolderDevices(nil, wanted)`: trimmed, non-empty, first occurrence.

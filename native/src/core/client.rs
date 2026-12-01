@@ -66,6 +66,7 @@ pub enum Code {
     Credential,
     Ambiguity,
     Dns,
+    Disconnected,
     Connection,
     Timeout,
     Tls,
@@ -76,13 +77,17 @@ pub enum Code {
 }
 
 impl Code {
+    pub fn is_outage(self) -> bool {
+        matches!(self, Code::Disconnected | Code::Dns | Code::Timeout)
+    }
+
     pub fn as_str(self) -> &'static str {
         match self {
             Code::Config => "config",
             Code::Credential => "credential",
             Code::Ambiguity => "ambiguity",
             Code::Dns => "dns",
-            Code::Connection => "connection",
+            Code::Disconnected | Code::Connection => "connection",
             Code::Timeout => "timeout",
             Code::Tls => "tls",
             Code::Http => "http",
@@ -126,7 +131,10 @@ fn transport_error(failure: http::Failure) -> Error {
         http::Failure::TlsUnsupported => Error::new(Code::Tls, foamy_helper::tls::UNSUPPORTED),
         http::Failure::Timeout => Error::new(Code::Timeout, "request timed out"),
         http::Failure::Dns => Error::new(Code::Dns, "target name could not be resolved"),
-        http::Failure::Connection => Error::new(Code::Connection, "could not connect to Syncthing"),
+        http::Failure::Connection => {
+            Error::new(Code::Disconnected, "could not connect to Syncthing")
+        }
+        http::Failure::Malformed => Error::new(Code::Connection, "could not connect to Syncthing"),
     }
 }
 

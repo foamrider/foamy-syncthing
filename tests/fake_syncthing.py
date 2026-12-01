@@ -196,6 +196,7 @@ class FakeSyncthing:
         self.lock = threading.Lock()
         self.overrides = {}
         self.down = None
+        self.before_reply = None
         self.next_event = 1
         handler = self._handler()
         self.unix = unix
@@ -284,7 +285,7 @@ class FakeSyncthing:
                 }
                 with fake.lock:
                     fake.requests.append(record)
-                if fake.down and fake.down():
+                if (fake.before_reply and fake.before_reply(self, target.path)) or (fake.down and fake.down()):
                     # A stopped Syncthing: drop the connection unanswered.
                     self.close_connection = True
                     return

@@ -52,10 +52,14 @@ rules a change must keep.
   `XDG_DATA_HOME`, `STCONFDIR`, `STHOMEDIR` and `STDATADIR` as applicable.
   Keep environment contents out of diagnostics and deny control on uncertainty.
 - Verify the running daemon's default config with authenticated
-  `/rest/system/paths`. Match its data lock to an exclusive flock in
-  `/proc/locks` (512 KiB limit), then check the owner's process identity
-  against the unit or its direct Syncthing child. During an API outage,
-  reuse that evidence only while the invocation and lock owner still match.
+  `/rest/system/paths`. Use `/proc/locks` (512 KiB) to find up to 16
+  candidate owners. Inspect descriptors only in the pinned MainPID or its
+  same-user direct child with the same executable. Match the lock's device
+  and inode to `fd/<n>` and verify the owner's exclusive whole-file flock
+  in `fdinfo/<n>`. Bound each search to 4096 entries and eight 64 KiB
+  fdinfo reads. During a transport outage, recheck the verified invocation,
+  process start time, descriptor and pinned inode. Discard evidence on a
+  conflicting device, path, authorization failure or invalid response.
 - Confirm the matched running invocation after Start and an inspected
   inactive state after Stop.
 - Run only `systemctl --user start|stop <unit>` for a matched, authorized

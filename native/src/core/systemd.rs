@@ -25,11 +25,11 @@ use std::time::{Duration, Instant};
 use super::client::SystemPaths;
 use foamy_helper::child::Bounded;
 use foamy_helper::io::{read_limited, read_limited_string};
-use rustix::fs::{AtFlags, Mode, OFlags, openat, statat};
+use rustix::fs::{AtFlags, Dir, Mode, OFlags, StatxFlags, open, openat, statat, statx};
 use serde::Deserialize;
 
 use super::gocompat::{base, clean, join};
-use super::types::{Lifecycle, bounded};
+use super::types::{Lifecycle, MAX_IDENTIFIER, bounded};
 
 const MAX_SHOW_OUTPUT: usize = 64 << 10;
 const SHOW_TIMEOUT: Duration = Duration::from_secs(3);
@@ -228,7 +228,22 @@ pub struct Observation {
 }
 
 impl Observation {
+    pub fn check_device(&mut self, device: &str) {
+        if self
+            .verified
+            .as_ref()
+            .is_some_and(|last| last.device != device)
+        {
+            self.distrust();
+        }
+    }
+
+    pub fn has_verified_daemon(&self) -> bool {
+        self.verified.is_some()
+    }
+
     pub fn distrust(&mut self) {
+        self.definition = None;
         self.external = true;
         self.verified = None;
     }
@@ -239,7 +254,7 @@ pub fn probe(
     binding: &Binding,
     target: &Target,
     api_online: bool,
-    paths: Option<&SystemPaths>,
+    paths: Option<(&SystemPaths, &str)>,
     observation: &mut Observation,
     deadline: Instant,
 ) -> Lifecycle {
@@ -267,7 +282,7 @@ pub fn probe(
         "active" | "activating" | "reloading"
     );
     if state.active
-        && let Some(paths) = paths
+        && let Some((paths, _)) = paths
         && (!valid_api_path(&paths.config) || clean(&paths.config) != clean(&target.config_path))
     {
         // A different authenticated config is conclusive. Do not inspect the unit's process.
@@ -301,20 +316,25 @@ pub fn probe(
                     invocation: unit.clone(),
                 });
                 if state.active {
-                    unit.environment =
-                        running_environment(get("MainPID"), get("InvocationID"), &unit)?;
+                    let pid = get("MainPID").parse::<u32>().ok().filter(|pid| *pid != 0)?;
+                    let main = File::open(format!("/proc/{pid}")).ok()?;
+                    unit.environment = running_environment(&main, get("InvocationID"), &unit)?;
                     identity = VerifiedDaemon::from_paths(
                         paths,
                         observation.verified.as_ref(),
-                        get("MainPID"),
+                        &main,
+                        pid,
                         get("InvocationID"),
+                        deadline,
                     );
-                    if (api_online || paths.is_some()) && identity.is_none() {
-                        return None;
-                    }
-                    // A default depends on files present at daemon startup. Only its authenticated
-                    // config and live lock can prove it. Explicit launch directories survive an outage.
-                    if identity.is_none() && !has_config_directory(argv, &unit.environment) {
+                    // Without a verified daemon, only a valid explicit launch can identify
+                    // the target during an outage. A default depends on files present at startup.
+                    if identity.is_none()
+                        && (api_online
+                            || paths.is_some()
+                            || !has_config_directory(argv, &unit.environment)
+                            || !valid_launch_directories(argv, &unit.environment))
+                    {
                         return None;
                     }
                 } else {
@@ -647,83 +667,217 @@ fn valid_api_path(path: &str) -> bool {
 
 /// The API reports its data lock. Linux identifies its exclusive flock owner,
 /// either MainPID or the Syncthing worker directly below the stock monitor.
-#[derive(PartialEq)]
 struct VerifiedDaemon {
+    device: String,
     invocation: String,
     owner: u32,
+    descriptor: u32,
     started: u64,
     lock_file: String,
+    // Hold a path-only descriptor so an unlinked inode cannot be recycled during an outage.
+    file: File,
 }
 
 impl VerifiedDaemon {
     fn from_paths(
-        paths: Option<&SystemPaths>,
+        paths: Option<(&SystemPaths, &str)>,
         previous: Option<&Self>,
-        main_pid: &str,
+        main: &File,
+        main_pid: u32,
         invocation: &str,
+        deadline: Instant,
     ) -> Option<Self> {
-        if let Some(paths) = paths {
-            return Self::inspect(main_pid, invocation, &paths.lock_file);
-        }
-        // An outage cannot transfer a previously authenticated path to another worker.
-        let last = previous?;
-        if last.invocation != invocation {
+        let (path, device) = match paths {
+            Some((paths, device)) => (&paths.lock_file, device),
+            None => {
+                let last = previous.filter(|last| last.invocation == invocation)?;
+                (&last.lock_file, last.device.as_str())
+            }
+        };
+        if device.len() > MAX_IDENTIFIER || !valid_api_path(path) || base(path) != "syncthing.lock"
+        {
             return None;
         }
-        let current = Self::inspect(main_pid, invocation, &last.lock_file)?;
-        (current == *last).then_some(current)
-    }
-
-    fn inspect(main_pid: &str, invocation: &str, lock_file: &str) -> Option<Self> {
-        if !valid_api_path(lock_file) || base(lock_file) != "syncthing.lock" {
-            return None;
-        }
-        let lock = fs::symlink_metadata(lock_file).ok()?;
+        let file = File::from(
+            open(
+                path.as_str(),
+                OFlags::PATH | OFlags::NOFOLLOW | OFlags::CLOEXEC,
+                Mode::empty(),
+            )
+            .ok()?,
+        );
+        let lock = file.metadata().ok()?;
         if !lock.is_file() || lock.uid() != rustix::process::getuid().as_raw() {
             return None;
         }
-        let device_inode = format!(
-            "{:02x}:{:02x}:{}",
-            rustix::fs::major(lock.dev()),
-            rustix::fs::minor(lock.dev()),
-            lock.ino()
-        );
-        let locks = read_limited_string(File::open("/proc/locks").ok()?, 512 << 10).ok()?;
-        let owner = locks.lines().find_map(|line| {
-            let mut fields = line.split_ascii_whitespace().skip(1);
-            if !fields.by_ref().take(3).eq(["FLOCK", "ADVISORY", "WRITE"]) {
+        let same_file =
+            |other: fs::Metadata| (other.dev(), other.ino()) == (lock.dev(), lock.ino());
+        // The global list only nominates owners. Its device number can differ from
+        // st_dev on Btrfs. The authorized owner's descriptor must prove the actual file.
+        let mut search = DescriptorSearch {
+            lock: &lock,
+            deadline,
+            entries_left: 4096,
+            info_left: 8,
+        };
+        let mut inspect = |owner, descriptor| {
+            if Instant::now() >= deadline {
                 return None;
             }
-            let pid = fields.next()?.parse::<u32>().ok()?;
-            (fields.eq([device_inode.as_str(), "0", "EOF"])).then_some(pid)
-        })?;
-        let dir = File::open(format!("/proc/{owner}")).ok()?;
-        let stat = openat(
-            &dir,
-            "stat",
-            OFlags::RDONLY | OFlags::CLOEXEC,
+            let child;
+            let dir = if owner == main_pid {
+                main
+            } else {
+                child = File::open(format!("/proc/{owner}")).ok()?;
+                &child
+            };
+            if dir.metadata().ok()?.uid() != lock.uid() {
+                return None;
+            }
+            let (parent, started) = process_identity(dir)?;
+            if owner != main_pid {
+                if parent != main_pid {
+                    return None;
+                }
+                let exe = statat(dir, "exe", AtFlags::empty()).ok()?;
+                let monitor = statat(main, "exe", AtFlags::empty()).ok()?;
+                if (exe.st_dev, exe.st_ino) != (monitor.st_dev, monitor.st_ino) {
+                    return None;
+                }
+            }
+            let descriptor = search.find(dir, owner, descriptor)?;
+            if process_identity(dir)? != (parent, started)
+                || !same_file(fs::symlink_metadata(path).ok()?)
+            {
+                return None;
+            }
+            Some((owner, started, descriptor))
+        };
+        let (owner, started, descriptor) = if paths.is_none() {
+            let last = previous?;
+            if !same_file(last.file.metadata().ok()?) {
+                return None;
+            }
+            let current = inspect(last.owner, Some(last.descriptor))?;
+            (current.1 == last.started).then_some(current)?
+        } else {
+            let locks = read_limited_string(File::open("/proc/locks").ok()?, 512 << 10).ok()?;
+            locks
+                .lines()
+                .filter_map(|line| flock_owner(line, lock.ino()))
+                .take(16)
+                .find_map(|owner| inspect(owner, None))?
+        };
+        Some(Self {
+            device: device.into(),
+            invocation: invocation.into(),
+            owner,
+            descriptor,
+            started,
+            lock_file: path.clone(),
+            file,
+        })
+    }
+}
+
+fn process_identity(dir: &File) -> Option<(u32, u64)> {
+    let stat = openat(dir, "stat", OFlags::RDONLY | OFlags::CLOEXEC, Mode::empty()).ok()?;
+    let stat = read_limited_string(File::from(stat), MAX_SHOW_OUTPUT as u64).ok()?;
+    // comm can contain spaces and ')'. PPid and starttime are fields 4 and 22.
+    let mut fields = stat.rsplit_once(')')?.1.split_ascii_whitespace();
+    Some((fields.nth(1)?.parse().ok()?, fields.nth(17)?.parse().ok()?))
+}
+
+fn flock_owner(record: &str, inode: u64) -> Option<u32> {
+    let mut fields = record.split_ascii_whitespace().skip(1);
+    if !fields.by_ref().take(3).eq(["FLOCK", "ADVISORY", "WRITE"]) {
+        return None;
+    }
+    let owner = fields.next()?.parse().ok()?;
+    let (_, number) = fields.next()?.rsplit_once(':')?;
+    (number.parse::<u64>().ok()? == inode && fields.eq(["0", "EOF"])).then_some(owner)
+}
+
+struct DescriptorSearch<'a> {
+    lock: &'a fs::Metadata,
+    deadline: Instant,
+    entries_left: usize,
+    info_left: usize,
+}
+
+impl DescriptorSearch<'_> {
+    fn find(&mut self, process: &File, owner: u32, previous: Option<u32>) -> Option<u32> {
+        let fds = openat(
+            process,
+            "fd",
+            OFlags::RDONLY | OFlags::DIRECTORY | OFlags::CLOEXEC,
             Mode::empty(),
         )
         .ok()?;
-        let stat = read_limited_string(File::from(stat), MAX_SHOW_OUTPUT as u64).ok()?;
-        // comm is parenthesized and can contain spaces or ')'. PPid and
-        // starttime (fields 4 and 22) identify the worker across PID reuse.
-        let mut fields = stat.rsplit_once(')')?.1.split_ascii_whitespace();
-        let parent = fields.nth(1)?;
-        let started = fields.nth(17)?.parse().ok()?;
-        if owner != main_pid.parse::<u32>().ok()? {
-            let exe = statat(&dir, "exe", AtFlags::empty()).ok()?;
-            let monitor = fs::metadata(format!("/proc/{main_pid}/exe")).ok()?;
-            if parent != main_pid || (exe.st_dev, exe.st_ino) != (monitor.dev(), monitor.ino()) {
+        if let Some(fd) = previous {
+            return self
+                .matches(process, &fds, owner, &fd.to_string())
+                .then_some(fd);
+        }
+        for entry in Dir::read_from(&fds).ok()? {
+            if self.entries_left == 0 || Instant::now() >= self.deadline {
                 return None;
             }
+            self.entries_left -= 1;
+            let entry = entry.ok()?;
+            let name = entry.file_name().to_str().ok()?;
+            if let Ok(fd) = name.parse()
+                && self.matches(process, &fds, owner, name)
+            {
+                return Some(fd);
+            }
         }
-        Some(Self {
-            invocation: invocation.into(),
-            owner,
-            started,
-            lock_file: lock_file.into(),
-        })
+        None
+    }
+
+    fn matches(&mut self, process: &File, fds: &rustix::fd::OwnedFd, owner: u32, fd: &str) -> bool {
+        let mount_of_selected_file = || {
+            let wanted = StatxFlags::INO | StatxFlags::MNT_ID;
+            let stat = statx(fds, fd, AtFlags::empty(), wanted).ok()?;
+            (StatxFlags::from_bits_retain(stat.stx_mask).contains(wanted)
+                && stat.stx_ino == self.lock.ino()
+                && rustix::fs::makedev(stat.stx_dev_major, stat.stx_dev_minor) == self.lock.dev())
+            .then_some(stat.stx_mnt_id)
+        };
+        let Some(mount) = mount_of_selected_file() else {
+            return false;
+        };
+        if self.info_left == 0 {
+            return false;
+        }
+        self.info_left -= 1;
+        let Ok(info) = openat(
+            process,
+            format!("fdinfo/{fd}"),
+            OFlags::RDONLY | OFlags::CLOEXEC,
+            Mode::empty(),
+        ) else {
+            return false;
+        };
+        let Ok(info) = read_limited_string(File::from(info), MAX_SHOW_OUTPUT as u64) else {
+            return false;
+        };
+        // All three fields come from the same kernel fdinfo snapshot. Recheck the
+        // descriptor slot after the read so closing or reusing it invalidates the match.
+        let number = |field| {
+            info.lines()
+                .find_map(|s| s.strip_prefix(field))?
+                .trim()
+                .parse::<u64>()
+                .ok()
+        };
+        number("mnt_id:") == Some(mount)
+            && number("ino:") == Some(self.lock.ino())
+            && info
+                .lines()
+                .filter_map(|line| line.strip_prefix("lock:"))
+                .any(|line| flock_owner(line, self.lock.ino()) == Some(owner))
+            && mount_of_selected_file() == Some(mount)
     }
 }
 
@@ -751,40 +905,36 @@ fn proc_records(dir: &File, name: &str) -> Option<Vec<u8>> {
 /// Only inspect the authorized unit's same-user main process. Its executable
 /// and kernel argv must agree with ExecStart before we read its environment.
 fn running_environment(
-    pid: &str,
+    dir: &File,
     invocation_id: &str,
     unit: &Invocation,
 ) -> Option<BTreeMap<String, String>> {
-    let pid: u32 = pid.parse().ok()?;
     let [(program, argv)] = unit.commands.as_slice() else {
         return None;
     };
-    if pid == 0
-        || invocation_id.len() != 32
+    if invocation_id.len() != 32
         || !invocation_id.bytes().all(|b| b.is_ascii_hexdigit())
         || base(program) != "syncthing"
     {
         return None;
     }
-    // Keep the directory open: PID reuse must not redirect later reads to a new process.
-    let dir = File::open(Path::new("/proc").join(pid.to_string())).ok()?;
     if dir.metadata().ok()?.uid() != rustix::process::getuid().as_raw() {
         return None;
     }
     let binary = super::gocompat::look_path("syncthing")?;
     let installed = fs::metadata(binary).ok()?;
     let configured = fs::metadata(program).ok()?;
-    let running = statat(&dir, "exe", AtFlags::empty()).ok()?;
+    let running = statat(dir, "exe", AtFlags::empty()).ok()?;
     let identity = (installed.dev(), installed.ino());
     if identity != (configured.dev(), configured.ino())
         || identity != (running.st_dev, running.st_ino)
-        || !proc_records(&dir, "cmdline")?
+        || !proc_records(dir, "cmdline")?
             .split(|&b| b == 0)
             .eq(argv.iter().map(String::as_bytes))
     {
         return None;
     }
-    let bytes = proc_records(&dir, "environ")?;
+    let bytes = proc_records(dir, "environ")?;
     let fields = bytes.split(|&b| b == 0);
     let mut ids = fields
         .clone()
@@ -878,6 +1028,57 @@ fn service_config_path(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn offline_evidence_requires_the_same_file_and_real_exclusive_flock() {
+        use rustix::fs::{FlockOperation, fcntl_lock};
+
+        let pid = std::process::id();
+        let dir = std::env::temp_dir().join(format!("foamy-flock-{pid}"));
+        fs::create_dir(&dir).unwrap();
+        let path = dir.join("syncthing.lock");
+        let original = File::create_new(&path).unwrap();
+        let main = File::open("/proc/self").unwrap();
+        let paths = SystemPaths {
+            lock_file: path.to_str().unwrap().into(),
+            ..SystemPaths::default()
+        };
+        let probe = |paths, previous| {
+            VerifiedDaemon::from_paths(
+                paths,
+                previous,
+                &main,
+                pid,
+                "invocation",
+                Instant::now() + SHOW_TIMEOUT,
+            )
+        };
+        let api = Some((&paths, "device"));
+        // POSIX record locks and shared flocks cannot prove Syncthing ownership.
+        fcntl_lock(&original, FlockOperation::NonBlockingLockExclusive).unwrap();
+        assert!(probe(api, None).is_none());
+        fcntl_lock(&original, FlockOperation::Unlock).unwrap();
+        original.lock_shared().unwrap();
+        assert!(probe(api, None).is_none());
+        original.unlock().unwrap();
+        original.lock().unwrap();
+        let verified = probe(api, None).expect("MainPID holds the exclusive flock");
+        assert!(probe(None, Some(&verified)).is_some());
+
+        fs::rename(&path, dir.join("original")).unwrap();
+        drop(original);
+        let replacement = File::create_new(&path).unwrap();
+        replacement.lock().unwrap();
+        assert!(
+            probe(None, Some(&verified)).is_none(),
+            "same owner replaced its lock inode"
+        );
+        assert!(
+            probe(api, None).is_some(),
+            "fresh API evidence identifies the new lock"
+        );
+        fs::remove_dir_all(dir).unwrap();
+    }
 
     #[test]
     fn units_are_validated_exactly() {

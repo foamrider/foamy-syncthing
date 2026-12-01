@@ -740,16 +740,18 @@ class LifecycleTests(CoreTest):
         core.ready()
         home = str(core.config_dir)
         argv = ["/usr/bin/syncthing", "serve"]
-        for flags, expected in [
-            (["-H=" + home], EXTERNAL),
-            (["-H", home], MANAGED),
-            (["-C=" + home], EXTERNAL),
-            (["-H" + home], MANAGED),
-            (["-C", home, "-D=" + home], EXTERNAL),
-            (["--home=" + home], MANAGED),
-        ]:
+        for index, (flags, expected) in enumerate(
+            [
+                (["-H=" + home], EXTERNAL),
+                (["-H", home], MANAGED),
+                (["-C=" + home], EXTERNAL),
+                (["-H" + home], MANAGED),
+                (["-C", home, "-D=" + home], EXTERNAL),
+                (["--home=" + home], MANAGED),
+            ]
+        ):
             core.set_systemctl({"ExecStart": argv + flags})
-            core.request("refresh", str(flags))
+            self.assertTrue(core.request("refresh", f"flags-{index}")["ok"], flags)
             self.assertEqual(controls(core.latest_state()["lifecycle"]), expected, flags)
 
     def test_changed_manager_environment_cannot_authorize_stop(self):
@@ -960,7 +962,7 @@ class LifecycleTests(CoreTest):
             [
                 ({"ExecStart": syncthing + ["--home", str(home), "--no-browser"]}, MANAGED),
                 ({"ExecStart": syncthing + ["--home", f"{home} Other"]}, EXTERNAL),
-                ({"ExecStart": syncthing + [f"--config={home}"]}, MANAGED),
+                ({"ExecStart": syncthing + [f"--config={home}", "--data", str(home)]}, MANAGED),
                 ({"Environment": [f"STHOMEDIR={home} -archive", "STNORESTART=1"]}, EXTERNAL),
                 ({"Environment": [f"STHOMEDIR={home}", "STNORESTART=1"]}, MANAGED),
             ],
@@ -1110,6 +1112,77 @@ class LifecycleTests(CoreTest):
         core.request("shutdown", "3")
         core.finish()
 
+    def test_mid_refresh_disconnect_requires_the_verified_lock_owner(self):
+        for endpoint in ("/rest/system/status", "/rest/system/paths", "/rest/config/devices"):
+            with self.subTest(endpoint=endpoint):
+                core = self.core()
+                self.assertEqual(controls(core.ready()["state"]["lifecycle"]), MANAGED)
+                # Lose the connection here and at every subsequent authenticated read.
+                outage = threading.Event()
+
+                def drop(_handler, path, endpoint=endpoint, outage=outage):
+                    if path == endpoint:
+                        outage.set()
+                    return path != "/rest/noauth/health" and outage.is_set()
+
+                core.syncthing.before_reply = drop
+                core.request("refresh", "disconnect")
+                state = core.latest_state()
+                self.assertFalse(state["connection"]["online"])
+                self.assertEqual(state["connection"]["error"]["code"], "connection")
+                self.assertTrue(state["lifecycle"]["canControl"], endpoint)
+                core.set_systemctl({})
+                result = core.action("lifecycle.stop", "replacement")
+                self.assertEqual(result.get("error", {}).get("code"), "lifecycle_forbidden", result)
+                self.assertNotIn(["systemctl", "--user", "stop", UNIT], core.calls())
+                core.request("shutdown", "done")
+                core.finish()
+
+    def test_paths_outage_cannot_hide_changed_identity_or_invalid_hydration(self):
+        core = self.core()
+        self.assertEqual(controls(core.ready()["state"]["lifecycle"]), MANAGED)
+        for index, (path, reply) in enumerate(
+            [
+                ("/rest/system/status", (200, {"myID": OTHER_ID})),
+                ("/rest/config/devices", (403, b"denied")),
+                ("/rest/config/devices", (200, b"bad json")),
+            ]
+        ):
+            with self.subTest(path=path, reply=reply):
+                core.syncthing.overrides[("GET", path)] = reply
+                core.syncthing.before_reply = lambda _handler, path: path == "/rest/system/paths"
+                result = core.action("lifecycle.stop", f"untrusted-{index}")
+                self.assertEqual(result.get("error", {}).get("code"), "lifecycle_forbidden", result)
+                self.assertNotIn(["systemctl", "--user", "stop", UNIT], core.calls())
+                core.syncthing.overrides.clear()
+                core.syncthing.before_reply = None
+                core.request("refresh", f"restored-{index}")
+                self.assertEqual(controls(core.latest_state()["lifecycle"]), MANAGED)
+
+    def test_stop_rechecks_local_evidence_when_paths_hangs(self):
+        core = self.core()
+        self.assertEqual(controls(core.ready()["state"]["lifecycle"]), MANAGED)
+        release = threading.Event()
+        self.addCleanup(release.set)
+
+        def withhold_paths(handler, path):
+            if core.systemctl_state()["ActiveState"] == "inactive":
+                return True
+            if path == "/rest/system/paths":
+                # A partial body waits for the overall HTTP deadline, past the header timeout.
+                handler.send_response(200)
+                handler.send_header("Content-Length", "100")
+                handler.end_headers()
+                handler.wfile.write(b"{")
+                release.wait(14)
+                return True
+            return False
+
+        core.syncthing.before_reply = withhold_paths
+        result = core.action("lifecycle.stop", "timed-out-paths", timeout=14)
+        self.assertTrue(result["ok"], result)
+        self.assertIn(["systemctl", "--user", "stop", UNIT], core.calls())
+
     def test_offline_default_needs_verified_identity_but_explicit_home_can_stop(self):
         core = self.core(start=False)
         core.syncthing.down = lambda: True
@@ -1130,6 +1203,13 @@ class LifecycleTests(CoreTest):
         core.set_systemctl({"ExecStart": ["/usr/bin/syncthing", "serve", "--home", str(core.config_dir)]})
         core.request("refresh", "explicit")
         self.assertTrue(core.latest_state()["lifecycle"]["canControl"])
+        for index, flags in enumerate(
+            (["--config", str(core.config_dir)], ["--home", str(core.config_dir), "--data", "/other"])
+        ):
+            core.set_systemctl({"ActiveState": "activating", "ExecStart": ["/usr/bin/syncthing", "serve", *flags]})
+            core.request("refresh", f"bad-directories-{index}")
+            self.assertFalse(core.latest_state()["lifecycle"]["canControl"], flags)
+            self.assertEqual(core.action("lifecycle.stop", f"denied-{index}")["error"]["code"], "lifecycle_forbidden")
         core.request("shutdown", "1")
         core.finish()
 
