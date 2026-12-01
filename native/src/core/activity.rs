@@ -9,7 +9,7 @@ use std::time::{Duration, Instant};
 use serde::Deserialize;
 use serde_json::Value;
 
-use super::client::{Code, Event, FileEntry};
+use super::client::{Code, Event, FileEntry, RequestBudget};
 use super::gocompat::base;
 use super::session::Session;
 use super::types::{
@@ -20,6 +20,12 @@ const ACTIVITY_HOLD: Duration = Duration::from_secs(10);
 pub const ACTIVITY_CYCLE: Duration = Duration::from_millis(2500);
 const MAX_ACTIVITY: usize = 12;
 const MAX_LOCAL_INDEX_FILES: usize = 16;
+// Keep most of the ten-second display window even when the API stalls.
+const BATCH_TIMEOUT: Duration = Duration::from_secs(2);
+const MAX_BATCH_LOOKUPS: usize = 48;
+// Reserve enough rescans for a full local-index event, even after a busy
+// batch has spent every lookup. Both phases end at the same deadline.
+const MAX_BATCH_RESCANS: usize = MAX_LOCAL_INDEX_FILES;
 
 #[derive(Clone, Debug)]
 struct Record {
@@ -278,9 +284,6 @@ impl Activities {
 impl Session {
     /// Applies activity events; true when the rotation changed.
     pub fn process_activity_events(&self, events: &[Event], now: Instant) -> bool {
-        let mut activities = self.activity.lock().unwrap_or_else(|e| e.into_inner());
-        let mut changed = false;
-        let mut answered = true;
         // The files of every `LocalIndexUpdated` event are looked up first, in
         // one set of rounds, so a poll of many events waits 150 ms in all for
         // deletions to land, not 150 ms per event.
@@ -293,18 +296,29 @@ impl Session {
                     .filter(|data| !data.folder.is_empty())
             })
             .collect();
-        let lookups: Vec<(&str, &str)> = updates
+        let files = updates
             .iter()
             .flatten()
-            .flat_map(|data| local_index_files(data).map(move |name| (data.folder.as_str(), name)))
-            .collect();
-        let mut infos = self.current_file_infos(&lookups, &mut answered).into_iter();
+            .flat_map(|data| local_index_files(data).map(move |name| (data.folder.as_str(), name)));
+        let infos = self.current_file_infos(files, now + BATCH_TIMEOUT);
+        let mut activities = self.activity.lock().unwrap_or_else(|e| e.into_inner());
+        let mut changed = false;
         for (event, update) in events.iter().zip(&updates) {
             changed = match event.kind.as_str() {
                 "RemoteDownloadProgress" => activities.remote_progress(event, now),
                 "DownloadProgress" => activities.download_progress(event, now),
                 "LocalIndexUpdated" => update.as_ref().is_some_and(|data| {
-                    self.local_index(&mut activities, data, &mut infos, now, &mut answered)
+                    let mut stored = false;
+                    for name in local_index_files(data) {
+                        let action =
+                            match infos.get(&(data.folder.as_str(), name)).copied().flatten() {
+                                Some(entry) if entry.deleted => "removing",
+                                Some(entry) if entry.directory => continue,
+                                _ => "syncing",
+                            };
+                        stored |= activities.store(&data.folder, name, action, "", now);
+                    }
+                    stored
                 }),
                 "ItemStarted" => activities.item_started(event, now),
                 "ItemFinished" => activities.item_finished(event),
@@ -315,89 +329,66 @@ impl Session {
         changed
     }
 
-    /// Applies one update with its files' lookups, taken from `infos` in the
-    /// order of `local_index_files`. `answered` turns false once a request of
-    /// this batch got no usable answer; no further rescan is sent then.
-    fn local_index(
+    // One result per distinct path, in first-seen request order. Files beyond
+    // the budget keep the usual "syncing" fallback. Directory rescans also
+    // share the deadline and happen before taking the rotation lock.
+    fn current_file_infos<'a>(
         &self,
-        activities: &mut Activities,
-        data: &LocalIndex,
-        infos: &mut impl Iterator<Item = (Option<Lookup>, bool)>,
-        now: Instant,
-        answered: &mut bool,
-    ) -> bool {
-        let mut changed = false;
-        for (name, (lookup, failed)) in local_index_files(data).zip(infos) {
-            let Some(entry) = lookup.filter(|_| !failed) else {
-                changed = activities.store(&data.folder, name, "syncing", "", now) || changed;
-                continue;
-            };
-            if entry.directory && !entry.deleted {
-                if *answered
-                    && let Err(error) = self.client.rescan_subdirectory(&data.folder, name)
-                    && error.code != Code::Http
-                {
-                    *answered = false;
-                }
-                continue;
+        files: impl Iterator<Item = (&'a str, &'a str)>,
+        deadline: Instant,
+    ) -> BTreeMap<(&'a str, &'a str), Option<Lookup>> {
+        let mut budget = RequestBudget::new(deadline, MAX_BATCH_LOOKUPS);
+        let mut infos = BTreeMap::new();
+        let mut pending = Vec::new();
+        for file in files {
+            if infos.insert(file, None).is_none() {
+                pending.push(file);
             }
-            let action = if entry.deleted { "removing" } else { "syncing" };
-            changed = activities.store(&data.folder, name, action, "", now) || changed;
+            if pending.len() == MAX_BATCH_LOOKUPS {
+                break;
+            }
         }
-        changed
-    }
-
-    /// Up to three reads of each `(folder, file)` 50 and 100 ms apart,
-    /// settling a file early on a deletion; per file, the bool is "the latest
-    /// read that was not empty failed". The files are read in rounds, so the
-    /// batch waits 150 ms at most, not 150 ms per file. Only an HTTP status
-    /// reply (a file not in the index yet) is worth another read: any other
-    /// failure (no answer, a refused key, a reply that can't be read) would
-    /// come back the same, and a request without an answer waits for its own
-    /// 15 s deadline. The lookups of the batch end there; files not read yet
-    /// have no entry. Of each reply only a `Lookup` is kept (the `local`
-    /// entry, else the `global` one), and the reply is dropped once it is
-    /// read.
-    fn current_file_infos(
-        &self,
-        files: &[(&str, &str)],
-        answered: &mut bool,
-    ) -> Vec<(Option<Lookup>, bool)> {
-        let mut results: Vec<(Option<Lookup>, bool)> = vec![(None, false); files.len()];
-        let mut pending: Vec<usize> = (0..files.len()).collect();
-        for attempt in 0..3u32 {
-            if attempt > 0 {
-                if pending.is_empty() || !*answered {
-                    break;
-                }
-                thread::sleep(Duration::from_millis(50 * u64::from(attempt)));
+        let mut answered = true;
+        for attempt in 0..3 {
+            let delay = Duration::from_millis(50 * attempt);
+            if pending.is_empty() || !answered || budget.time_left() <= delay {
+                break;
             }
-            pending.retain(|&index| {
-                if !*answered {
+            if !delay.is_zero() {
+                thread::sleep(delay);
+            }
+            pending.retain(|&(folder, name)| {
+                if !answered || budget.time_left().is_zero() {
                     return false;
                 }
-                let (lookup, failed) = &mut results[index];
-                let (folder_id, name) = files[index];
-                match self.client.file_info(folder_id, name) {
+                match self.client.file_info(folder, name, &mut budget) {
                     Ok(candidate) => match candidate.local.as_ref().or(candidate.global.as_ref()) {
                         Some(entry) => {
-                            *failed = false;
-                            *lookup = Some(Lookup::from(entry));
+                            infos.insert((folder, name), Some(Lookup::from(entry)));
                             !entry.deleted
                         }
                         None => true,
                     },
                     Err(error) => {
-                        *failed = true;
-                        if error.code != Code::Http {
-                            *answered = false;
-                        }
-                        true
+                        infos.insert((folder, name), None);
+                        answered = error.code == Code::Http;
+                        answered
                     }
                 }
             });
         }
-        results
+        let mut rescans = RequestBudget::new(deadline, MAX_BATCH_RESCANS);
+        for (&(folder, name), entry) in &infos {
+            if !answered || rescans.time_left().is_zero() {
+                break;
+            }
+            if entry.is_some_and(|e| e.directory && !e.deleted)
+                && let Err(error) = self.client.rescan_subdirectory(folder, name, &mut rescans)
+            {
+                answered = error.code == Code::Http;
+            }
+        }
+        infos
     }
 
     /// Publishes the rotation (Syncshell `publishActivity`).
@@ -527,8 +518,84 @@ mod tests {
         // The batch waits 150 ms in all, where 150 ms per event came to 3 s.
         let took = started.elapsed();
         assert!(took < Duration::from_secs(2), "{took:?}");
-        assert_eq!(requests(&heads).len(), 20 * 3);
+        assert!(
+            requests(&heads).len() <= 48,
+            "the batch exceeded its request budget"
+        );
         assert_eq!(actions(&session, now).len(), 12);
+    }
+
+    #[test]
+    fn duplicate_directories_share_lookups_and_rescans() {
+        let (session, heads) = syncthing(|_, _| reply("200 OK", "", r#"{"local":{"type":1}}"#));
+        let event = || local_index(&["photos", "photos"]);
+        session.process_activity_events(&[event(), event()], Instant::now());
+        let heads = requests(&heads);
+        assert_eq!(heads.iter().filter(|h| h.starts_with("GET ")).count(), 3);
+        assert_eq!(heads.iter().filter(|h| h.starts_with("POST ")).count(), 1);
+    }
+
+    #[test]
+    fn a_full_update_can_still_rescan_its_directories() {
+        let (session, heads) = syncthing(|_, _| reply("200 OK", "", r#"{"local":{"type":1}}"#));
+        let names: Vec<String> = (0..16).map(|i| format!("dir-{i}")).collect();
+        let files: Vec<_> = names.iter().map(String::as_str).collect();
+        session.process_activity_events(&[local_index(&files)], Instant::now());
+        let heads = requests(&heads);
+        assert_eq!(
+            heads.iter().filter(|h| h.starts_with("POST ")).count(),
+            names.len()
+        );
+    }
+
+    #[test]
+    fn the_activity_rotation_remains_available_during_file_requests() {
+        let (started, waiting) = std::sync::mpsc::channel();
+        let (release, gate) = std::sync::mpsc::channel();
+        let (session, _) = syncthing(move |_, _| {
+            started.send(()).unwrap();
+            gate.recv_timeout(Duration::from_secs(5)).unwrap();
+            file(true)
+        });
+        thread::scope(|scope| {
+            scope.spawn(|| {
+                session.process_activity_events(&[local_index(&["held"])], Instant::now())
+            });
+            waiting.recv_timeout(Duration::from_secs(5)).unwrap();
+            let available = session.activity.try_lock().is_ok();
+            release.send(()).unwrap();
+            assert!(
+                available,
+                "the HTTP lookup blocked readers of the activity rotation"
+            );
+        });
+    }
+
+    #[test]
+    fn a_stalled_lookup_settles_within_the_batch_deadline() {
+        let (started, request) = std::sync::mpsc::channel();
+        let (release, gate) = std::sync::mpsc::channel();
+        let (finished, result) = std::sync::mpsc::channel();
+        let (session, _) = syncthing(move |_, _| {
+            started.send(()).unwrap();
+            gate.recv_timeout(Duration::from_secs(10)).unwrap();
+            file(true)
+        });
+        thread::scope(|scope| {
+            scope.spawn(|| {
+                finished
+                    .send(
+                        session.process_activity_events(&[local_index(&["held"])], Instant::now()),
+                    )
+                    .unwrap();
+            });
+            request.recv_timeout(Duration::from_secs(5)).unwrap();
+            // Well below the ordinary 15-second request timeout. Release the
+            // fixture even on failure so the worker can always finish.
+            let settled = result.recv_timeout(Duration::from_secs(4));
+            release.send(()).unwrap();
+            assert_eq!(settled, Ok(true), "a stalled lookup outlived the batch");
+        });
     }
 
     #[test]
@@ -575,7 +642,7 @@ mod tests {
     }
 
     #[test]
-    fn the_batch_keeps_two_flags_of_each_lookup_not_the_reply() {
+    fn large_type_fields_still_distinguish_directories_from_files() {
         // A large `type` value is read for its meaning only.
         let padding = "x".repeat(64 << 10);
         let (session, _) = syncthing(move |target, _| {
@@ -587,17 +654,9 @@ mod tests {
             let body = serde_json::json!({"global": {"type": kind, "deleted": false}});
             reply("200 OK", "", &body.to_string())
         });
-        let mut answered = true;
-        let kept = session.current_file_infos(&[("f", "photos"), ("f", "notes")], &mut answered);
-        let lookup = |directory| Lookup {
-            directory,
-            deleted: false,
-        };
-        assert_eq!(
-            kept,
-            [(Some(lookup(true)), false), (Some(lookup(false)), false)]
-        );
-        assert!(answered);
+        let now = Instant::now();
+        session.process_activity_events(&[local_index(&["photos", "notes"])], now);
+        assert_eq!(actions(&session, now), [("notes".into(), "syncing".into())]);
     }
 
     #[test]

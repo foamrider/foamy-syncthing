@@ -6,7 +6,7 @@
 
 use std::collections::BTreeMap;
 use std::fmt;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use serde::de::{DeserializeOwned, Deserializer};
 use serde::{Deserialize, Serialize};
@@ -20,6 +20,43 @@ const REQUEST_TIMEOUT: Duration = Duration::from_secs(15);
 const EVENT_TIMEOUT: Duration = Duration::from_secs(70);
 /// Go's `CheckRedirect` refuses the third redirect.
 const MAX_REDIRECTS: usize = 2;
+
+/// A shared deadline and REST request limit. Each redirect costs one request;
+/// the transport can retry a GET once when an idle connection closes.
+pub(super) struct RequestBudget {
+    deadline: Instant,
+    remaining: usize,
+}
+
+impl RequestBudget {
+    pub fn new(deadline: Instant, remaining: usize) -> Self {
+        Self {
+            deadline,
+            remaining,
+        }
+    }
+
+    fn single(timeout: Duration) -> Self {
+        Self::new(Instant::now() + timeout, MAX_REDIRECTS + 1)
+    }
+
+    pub fn time_left(&self) -> Duration {
+        if self.remaining == 0 {
+            Duration::ZERO
+        } else {
+            self.deadline.saturating_duration_since(Instant::now())
+        }
+    }
+
+    fn take(&mut self) -> Result<Duration, Error> {
+        let left = self.time_left();
+        if left.is_zero() {
+            return Err(Error::new(Code::Timeout, "request timed out"));
+        }
+        self.remaining -= 1;
+        Ok(left)
+    }
+}
 
 /// Syncshell's stable failure classes (`ErrorCode`).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -358,9 +395,9 @@ impl Client {
         path: &str,
         body: Option<&[u8]>,
         authenticated: bool,
-        events: bool,
+        budget: &mut RequestBudget,
     ) -> Result<Option<T>, Error> {
-        self.request_raw(method, path, body, authenticated, events, true)
+        self.request_raw(method, path, body, authenticated, budget, true)
             .and_then(|contents| contents.map(|bytes| decode::<T>(&bytes)).transpose())
     }
 
@@ -372,18 +409,12 @@ impl Client {
         path: &str,
         body: Option<&[u8]>,
         authenticated: bool,
-        events: bool,
+        budget: &mut RequestBudget,
         want_body: bool,
     ) -> Result<Option<Vec<u8>>, Error> {
         let mut method = method.to_string();
         let mut target = path.to_string();
         let mut body = body.map(<[u8]>::to_vec);
-        let timeout = if events {
-            EVENT_TIMEOUT
-        } else {
-            REQUEST_TIMEOUT
-        };
-        let started = std::time::Instant::now();
         for redirects in 0..=MAX_REDIRECTS + 1 {
             let mut headers: Vec<(&str, &str)> = vec![("Accept", "application/json")];
             if body.is_some() {
@@ -392,10 +423,7 @@ impl Client {
             if authenticated {
                 headers.push(("X-API-Key", &self.api_key.0));
             }
-            let left = timeout.saturating_sub(started.elapsed());
-            if left.is_zero() {
-                return Err(Error::new(Code::Timeout, "request timed out"));
-            }
+            let left = budget.take()?;
             let response = self
                 .transport
                 .request(
@@ -482,15 +510,28 @@ impl Client {
 
     fn get<T: DeserializeOwned + Default>(&self, path: &str) -> Result<T, Error> {
         Ok(self
-            .request("GET", path, None, true, false)?
+            .request(
+                "GET",
+                path,
+                None,
+                true,
+                &mut RequestBudget::single(REQUEST_TIMEOUT),
+            )?
             .unwrap_or_default())
     }
 
     fn send_json(&self, method: &str, path: &str, value: &impl Serialize) -> Result<(), Error> {
         let body = serde_json::to_vec(value)
             .map_err(|_| Error::new(Code::Schema, "could not encode Syncthing request"))?;
-        self.request_raw(method, path, Some(&body), true, false, false)
-            .map(|_| ())
+        self.request_raw(
+            method,
+            path,
+            Some(&body),
+            true,
+            &mut RequestBudget::single(REQUEST_TIMEOUT),
+            false,
+        )
+        .map(|_| ())
     }
 
     /// Transport without the credential.
@@ -501,7 +542,13 @@ impl Client {
             status: String,
         }
         let health: Health = self
-            .request("GET", "/rest/noauth/health", None, false, false)?
+            .request(
+                "GET",
+                "/rest/noauth/health",
+                None,
+                false,
+                &mut RequestBudget::single(REQUEST_TIMEOUT),
+            )?
             .unwrap_or_default();
         if health.status != "OK" {
             return Err(Error::new(
@@ -599,7 +646,7 @@ impl Client {
             &format!("/rest/config/folders/{}", path_escape(folder_id)),
             None,
             true,
-            false,
+            &mut RequestBudget::single(REQUEST_TIMEOUT),
             false,
         )
         .map(|_| ())
@@ -619,21 +666,34 @@ impl Client {
         Ok(response.random)
     }
 
-    pub fn file_info(&self, folder_id: &str, name: &str) -> Result<FileInfo, Error> {
-        self.get(&format!(
+    pub(super) fn file_info(
+        &self,
+        folder_id: &str,
+        name: &str,
+        budget: &mut RequestBudget,
+    ) -> Result<FileInfo, Error> {
+        let path = format!(
             "/rest/db/file?folder={}&file={}",
             query_escape(folder_id),
             query_escape(name)
-        ))
+        );
+        Ok(self
+            .request("GET", &path, None, true, budget)?
+            .unwrap_or_default())
     }
 
-    pub fn rescan_subdirectory(&self, folder_id: &str, subdirectory: &str) -> Result<(), Error> {
+    pub(super) fn rescan_subdirectory(
+        &self,
+        folder_id: &str,
+        subdirectory: &str,
+        budget: &mut RequestBudget,
+    ) -> Result<(), Error> {
         let path = format!(
             "/rest/db/scan?folder={}&sub={}",
             query_escape(folder_id),
             query_escape(subdirectory)
         );
-        self.request_raw("POST", &path, None, true, false, false)
+        self.request_raw("POST", &path, None, true, budget, false)
             .map(|_| ())
     }
 
@@ -644,7 +704,14 @@ impl Client {
         if !folder_id.is_empty() {
             path.push_str(&format!("?folder={}", query_escape(folder_id)));
         }
-        match self.request_raw("POST", &path, None, true, false, false) {
+        match self.request_raw(
+            "POST",
+            &path,
+            None,
+            true,
+            &mut RequestBudget::single(REQUEST_TIMEOUT),
+            false,
+        ) {
             Ok(_) => Ok(Rescan::Completed),
             Err(error) if error.code == Code::Timeout && self.rescan_started(folder_id) => {
                 Ok(Rescan::Running)
@@ -686,7 +753,13 @@ impl Client {
         query.push(format!("timeout={timeout_seconds}"));
         let path = format!("/rest/events?{}", query.join("&"));
         Ok(self
-            .request::<Vec<Event>>("GET", &path, None, true, true)?
+            .request::<Vec<Event>>(
+                "GET",
+                &path,
+                None,
+                true,
+                &mut RequestBudget::single(EVENT_TIMEOUT),
+            )?
             .unwrap_or_default())
     }
 }

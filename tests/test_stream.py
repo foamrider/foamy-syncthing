@@ -39,7 +39,10 @@ BUSCTL = [
     "org.freedesktop.systemd1.Service",
     "ExecStart",
     "Environment",
+    "EnvironmentFiles",
+    "UnsetEnvironment",
 ]
+MANAGER = [*BUSCTL[:5], "/org/freedesktop/systemd1", "org.freedesktop.systemd1.Manager", "Environment"]
 
 
 def controls(lifecycle):
@@ -634,7 +637,7 @@ class LifecycleTests(CoreTest):
         actions = [c for c in calls if c != SHOW]
         self.assertEqual(actions, [["systemctl", "--user", "stop", UNIT], ["systemctl", "--user", "start", UNIT]])
         self.assertTrue(all(c == SHOW for c in calls if c not in actions))
-        self.assertEqual({tuple(c) for c in core.calls() if c[0] == "busctl"}, {tuple(BUSCTL)})
+        self.assertEqual({tuple(c) for c in core.calls() if c[0] == "busctl"}, {tuple(BUSCTL), tuple(MANAGER)})
         core.request("shutdown", "4")
         core.finish()
 
@@ -735,6 +738,38 @@ class LifecycleTests(CoreTest):
         core.request("shutdown", "1")
         core.finish()
 
+    def test_uncertain_service_configurations_cannot_control_the_selected_instance(self):
+        core, home = self.home_core("plugin-only")
+        core.start()
+        core.ready()
+        argv = ["/usr/bin/syncthing", "serve", "--home", str(home)]
+        self.assert_unit_controls(
+            core,
+            [
+                ({}, EXTERNAL),
+                ({"ManagerEnvironment": [f"HOME={core.home}", f"STCONFDIR={home}", f"STDATADIR={home}"]}, MANAGED),
+                ({"ManagerEnvironment": [f"HOME={core.home}", "STCONFDIR=/srv/other"]}, EXTERNAL),
+                ({"ExecStart": argv}, MANAGED),
+                ({"ExecStart": argv, "EnvironmentFiles": [["/srv/syncthing.env", False]]}, EXTERNAL),
+                ({"ExecStart": argv}, MANAGED),
+                ({"ExecStart": argv + ["--config=/srv/other"]}, EXTERNAL),
+                (
+                    {
+                        "ExecStart": ["/usr/bin/syncthing", "serve", "--data", str(home)],
+                        "Environment": [f"STCONFDIR={home}"],
+                    },
+                    MANAGED,
+                ),
+                ({}, EXTERNAL),
+                ({"Environment": [f"STHOMEDIR={home}"], "UnsetEnvironment": ["TMPDIR"]}, MANAGED),
+                ({"Environment": [f"STHOMEDIR={home}"], "UnsetEnvironment": ["STHOMEDIR"]}, EXTERNAL),
+                ({"Environment": [f"STHOMEDIR={home}"]}, MANAGED),
+                ({"Environment": [f"STHOMEDIR={home}", "STCONFDIR=/srv/other"]}, EXTERNAL),
+            ],
+        )
+        core.request("shutdown", "done")
+        core.finish()
+
     def test_a_unit_for_a_longer_directory_is_external(self):
         # `systemctl show` prints a unit for "<home> -archive" like one for
         # <home> with one more option; the bus keeps them apart.
@@ -793,12 +828,12 @@ class LifecycleTests(CoreTest):
                     {"ExecStart": ["/usr/bin/syncthing", "$ARGS"], "Environment": ["ARGS=serve --home /srv/other"]},
                     EXTERNAL,
                 ),
-                ({"ExecStart": syncthing}, MANAGED),
+                ({"Environment": [f"STHOMEDIR={home}"]}, MANAGED),
                 (
                     {"ExecStart": ["/usr/bin/syncthing", "${ARGS}"], "Environment": [f"ARGS=serve --home {home}"]},
                     EXTERNAL,
                 ),
-                ({"ExecStart": syncthing}, MANAGED),
+                ({"Environment": [f"STHOMEDIR={home}"]}, MANAGED),
                 # Started without the ":" prefix, this runs <HOME>/Sync$1.
                 ({"ExecStart": syncthing + ["--home", str(home)]}, EXTERNAL),
             ],
@@ -964,6 +999,7 @@ class ArgumentTests(CoreTest):
         core.finish()
         # Ambiguous without an answer from `syncthing paths`.
         core = self.core(start=False)
+        core.env["FAKE_SYNCTHING_CONFIG"] = ""
         second = core.home / "config" / "syncthing" / "config.xml"
         second.parent.mkdir(parents=True)
         second.write_text("<configuration/>")

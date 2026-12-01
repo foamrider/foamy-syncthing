@@ -1273,12 +1273,22 @@ import QtTest
 import Quickshell
 import "harness"
 import "plugin" as Plugin
+import "plugin/service" as Service
 
 ShellRoot {
   id: shell
   property var service: null
   property var panel: null
   property int checks: 0
+  readonly property bool missingTimeout: Quickshell.env("FOAMY_TEST_MISSING_TIMEOUT") === "1"
+  // The queued probe uses a working command once the launch error is reported.
+  Service.PackageController {
+    id: probe
+    probing: false
+    helperPath: ""
+    onPackageErrorChanged: if (packageError)
+      statusProcess.command = ["echo", '{"state":"missing"}']
+  }
   readonly property string chosen: Quickshell.env("FAKE_PICKER_PATH")
   function check(ok, what) { checks++; if (!ok) console.log("FOAMY FAIL " + what) }
   // The first item under `item` with this objectName.
@@ -1317,6 +1327,28 @@ ShellRoot {
         // Laid out and focused, as when the chooser's button on it is pressed.
         wait.waitFor(function() { return field && field.width > 0 && field.inputActiveFocus }, 10000, function(ok) {
           check(ok, "the Add folder page shows its path field")
+          if (shell.missingTimeout) {
+            panel.pickerTimeoutCommand = "/nonexistent/foamy-timeout"
+            probe.statusProcess.command = [panel.pickerTimeoutCommand]
+            probe.updateStatus()
+            probe.updateStatus()
+            panel.browseFolder()
+            wait.waitFor(function() {
+              return probe.canInstall && panel.opened && !panel.returningFromBrowser && panel.pickerError !== ""
+            }, 3000, function(done) {
+              check(probe.canInstall && probe.packageError === "", "queued installation probe recovers from failed launch")
+              check(panel.opened && panel.view.addOpen && !panel.returningFromBrowser
+                    && panel.pickerError === "The folder chooser failed; enter the path manually.",
+                    "a chooser that cannot start reopens the Add folder page with its error")
+              field.focusInput()
+              keys.keyClick(Qt.Key_X, Qt.NoModifier, -1)
+              check(field.text === "x", "the reopened folder path accepts manual input")
+              console.log("FOAMY CHECKS " + checks)
+              console.log("FOAMY DONE")
+              Qt.quit()
+            })
+            return
+          }
           panel.browseFolder()
           wait.waitFor(function() {
             return panel.opened && !panel.returningFromBrowser && field.text === shell.chosen && field.inputActiveFocus
@@ -1961,6 +1993,8 @@ if not run(
     name="service",
     probe_fail=True,
 ):
+    status = 1
+if not run("4.5", CHOOSER_SHELL, env={"FOAMY_TEST_MISSING_TIMEOUT": "1"}, name="failed start"):
     status = 1
 if not run("4.5", MISSING_SHELL, missing_helper=True, name="missing helper"):
     status = 1

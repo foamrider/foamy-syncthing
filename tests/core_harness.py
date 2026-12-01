@@ -88,7 +88,7 @@ else:
 # harness's unit is answered. "busctl": "fail" or "hang" in the unit state
 # makes it fail or never answer.
 BUSCTL = r"""#!/usr/bin/python3 -I
-import json, os, sys, time
+import json, os, shutil, sys, time
 args = sys.argv[1:]
 with open(os.environ["FAKE_CALLS"], "a") as log:
     log.write(json.dumps(["busctl"] + args) + "\n")
@@ -98,22 +98,43 @@ if state.get("busctl") == "hang":
     time.sleep(60)
 read = ["--user", "--json=short", "get-property", "org.freedesktop.systemd1",
         "/org/freedesktop/systemd1/unit/syncthing_2eservice", "org.freedesktop.systemd1.Service",
-        "ExecStart", "Environment"]
+        "ExecStart", "Environment", "EnvironmentFiles", "UnsetEnvironment"]
+manager = read[:4] + ["/org/freedesktop/systemd1", "org.freedesktop.systemd1.Manager", "Environment"]
+if args == manager:
+    defaults = [k + "=" + os.environ[k] for k in ("HOME", "XDG_CONFIG_HOME", "XDG_STATE_HOME") if k in os.environ]
+    print(json.dumps({"type": "as", "data": state.get("ManagerEnvironment", defaults)}))
+    sys.exit(0)
 if args != read or state.get("busctl") == "fail":
     print("Failed to get property ExecStart: private-Canary-847", file=sys.stderr)
     sys.exit(1)
 argv = state.get("ExecStart", [])
-commands = [[argv[0], argv, False, 0, 0, 0, 0, 0, 0, 0]] if argv else []
+commands = []
+if argv:
+    program = shutil.which("syncthing") if argv[0] == "/usr/bin/syncthing" else argv[0]
+    commands.append([program, argv, False, 0, 0, 0, 0, 0, 0, 0])
 print(json.dumps({"type": "a(sasbttttuii)", "data": commands}, separators=(",", ":")))
 print(json.dumps({"type": "as", "data": state.get("Environment", [])}, separators=(",", ":")))
+print(json.dumps({"type": "a(sb)", "data": state.get("EnvironmentFiles", [])}))
+print(json.dumps({"type": "as", "data": state.get("UnsetEnvironment", [])}))
 """
 
 SYNCTHING = r"""#!/usr/bin/python3 -I
 import json, os, sys
-with open(os.environ["FAKE_CALLS"], "a") as log:
-    log.write(json.dumps(["syncthing"] + sys.argv[1:]) + "\n")
+if "FAKE_CALLS" in os.environ:
+    with open(os.environ["FAKE_CALLS"], "a") as log:
+        log.write(json.dumps(["syncthing"] + sys.argv[1:]) + "\n")
 if sys.argv[1:] == ["paths"]:
-    print("Configuration file:\n\t" + os.environ.get("FAKE_SYNCTHING_CONFIG", "") + "\n")
+    if "FAKE_SYNCTHING_CONFIG" in os.environ:
+        path = os.environ["FAKE_SYNCTHING_CONFIG"]
+    else:
+        if bool(os.environ.get("STCONFDIR")) != bool(os.environ.get("STDATADIR")):
+            sys.exit(1)
+        home = os.environ.get("STCONFDIR") or os.environ.get("STHOMEDIR")
+        if not home:
+            state = os.environ.get("XDG_STATE_HOME") or os.path.join(os.environ["HOME"], ".local/state")
+            home = os.path.join(state, "syncthing")
+        path = os.path.join(home, "config.xml")
+    print("Configuration file:\n\t" + path + "\n")
 """
 
 

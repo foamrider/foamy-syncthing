@@ -23,6 +23,7 @@ Panel {
 
   readonly property bool editingSettings: settingsState.editing
   property string pickerError: ""
+  property string pickerTimeoutCommand: "timeout"
   property bool returningFromBrowser: false
   readonly property alias popup: popupWindow
   readonly property var view: popupWindow.bodyItem
@@ -139,7 +140,7 @@ Panel {
   // The folder chooser is the desktop's (xdg-desktop-portal, through the
   // helper's pick-folder), a separate window: release the popup while it is open.
   function browseFolder() {
-    if (folderPicker.running)
+    if (returningFromBrowser)
       return
     pickerError = ""
     returningFromBrowser = true
@@ -151,28 +152,34 @@ Panel {
     id: folderPicker
     // The helper waits up to 30 minutes for the choice (the dialog waits on
     // the user) and then answers PORTAL_FAILED; this is the backstop.
-    command: ["timeout", "--kill-after=5s", "1830s"].concat(FoamyNative.command(FoamyNative.localPath(Qt.resolvedUrl(".")), "foamy-syncthing-helper", ["pick-folder", FoamyI18n.t("Choose a Syncthing folder"), FoamyI18n.t("Choose")]))
+    command: [root.pickerTimeoutCommand, "--kill-after=5s", "1830s"].concat(FoamyNative.command(FoamyNative.localPath(Qt.resolvedUrl(".")), "foamy-syncthing-helper", ["pick-folder", FoamyI18n.t("Choose a Syncthing folder"), FoamyI18n.t("Choose")]))
     stdout: StdioCollector {
       id: folderPickerOutput
       waitForEnd: true
     }
     onExited: function (exitCode) {
-      var reply = PanelModel.folderPickReply(exitCode, folderPickerOutput.text)
-      root.open()
-      if (FoamyNative.unavailable(exitCode))
-        root.pickerError = FoamyI18n.t(FoamyNative.UNAVAILABLE_TEXT)
-      else if (reply.error === "NO_SESSION_BUS")
-        root.pickerError = FoamyI18n.t("The folder chooser needs a session bus, and there is none; enter the path manually.")
-      else if (reply.error === "PORTAL_UNAVAILABLE")
-        root.pickerError = FoamyI18n.t("No folder chooser is running (xdg-desktop-portal); enter the path manually.")
-      else if (reply.error)
-        root.pickerError = FoamyI18n.t("The folder chooser failed; enter the path manually.")
-      else if (reply.path && root.view)
-        root.view.setAddPath(reply.path)
-      Qt.callLater(function () {
-        root.returningFromBrowser = false
-      })
+      root.finishFolderPicker(exitCode, folderPickerOutput.text)
     }
+    onRunningChanged: if (!running)
+      root.finishFolderPicker(-1, "")
+  }
+
+  function finishFolderPicker(exitCode, output) {
+    if (!returningFromBrowser)
+      return
+    var reply = PanelModel.folderPickReply(exitCode, output)
+    root.open()
+    if (FoamyNative.unavailable(exitCode))
+      root.pickerError = FoamyI18n.t(FoamyNative.UNAVAILABLE_TEXT)
+    else if (reply.error === "NO_SESSION_BUS")
+      root.pickerError = FoamyI18n.t("The folder chooser needs a session bus, and there is none; enter the path manually.")
+    else if (reply.error === "PORTAL_UNAVAILABLE")
+      root.pickerError = FoamyI18n.t("No folder chooser is running (xdg-desktop-portal); enter the path manually.")
+    else if (reply.error)
+      root.pickerError = FoamyI18n.t("The folder chooser failed; enter the path manually.")
+    else if (reply.path && root.view)
+      root.view.setAddPath(reply.path)
+    root.returningFromBrowser = false
   }
 
   // Native events update folders live; refresh service health while the popup is open.

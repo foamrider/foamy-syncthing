@@ -40,7 +40,7 @@ QtObject {
   readonly property bool canInstall: state === "missing" && !refreshing && !packageActionRunning
 
   function updateStatus() {
-    if (statusProcess.running) {
+    if (refreshing) {
       _statusRefreshPending = true
       return
     }
@@ -159,18 +159,26 @@ QtObject {
     }
 
     onExited: function (exitCode) {
-      root._groupKill = []
-      var rerun = root._statusRefreshPending
-      root.refreshing = false
-      if (exitCode === 0) {
-        root._checkError = ""
-        root.applyStatus(root._statusOutput)
-      } else {
-        root._checkError = String(root._statusErrorOutput || FoamyI18n.t("Could not check Syncthing installation")).trim()
-      }
-      root._statusRefreshPending = false
-      if (rerun)
-        Qt.callLater(root.updateStatus)
+      root.finishStatus(exitCode)
     }
+    onRunningChanged: if (!running)
+      root.finishStatus(-1)
+  }
+
+  function finishStatus(exitCode) {
+    if (!refreshing)
+      return
+    _groupKill = []
+    var rerun = _statusRefreshPending
+    _statusRefreshPending = false
+    refreshing = false
+    if (exitCode === 0) {
+      _checkError = ""
+      applyStatus(_statusOutput)
+    } else {
+      _checkError = String(_statusErrorOutput || FoamyI18n.t("Could not check Syncthing installation")).trim()
+    }
+    if (rerun)
+      Qt.callLater(updateStatus)
   }
 }

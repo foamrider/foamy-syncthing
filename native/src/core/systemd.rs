@@ -1,12 +1,10 @@
 //! One explicitly authorized systemd user unit (Syncshell
-//! `internal/systemduser`). The core runs exactly
-//! `systemctl --user show <unit> --no-pager --property=LoadState
-//! --property=ActiveState --property=UnitFileState --property=FragmentPath`
-//! and `busctl --user --json=short get-property org.freedesktop.systemd1
-//! <unit object path> org.freedesktop.systemd1.Service ExecStart Environment`
-//! (3 s each) and `systemctl --user start|stop <unit>` (10 s), with stdin
-//! `/dev/null`, output captured and capped at 64 KiB and never shown, and
-//! only for a unit named on the command line with `--lifecycle-authorized`.
+//! `internal/systemduser`). Lifecycle probing reads unit state with
+//! `systemctl --user show` and execution properties with `busctl`. For a
+//! default directory it reads the manager environment and runs `syncthing
+//! paths` with only the effective directory variables. Each probe command
+//! has a 3 s limit and 64 KiB of output. Only the unit explicitly authorized
+//! on the command line can receive `systemctl --user start|stop` (10 s).
 //! The unit's argv and environment come from the bus, not from `systemctl
 //! show` as in Syncshell: `systemctl show` joins argv with spaces and drops
 //! the unit file's quotes, so its text can't say where a directory with a
@@ -111,6 +109,7 @@ fn show(unit: &str) -> Option<BTreeMap<String, String>> {
 struct Invocation {
     commands: Vec<(String, Vec<String>)>,
     environment: Vec<String>,
+    indirect_environment: bool,
 }
 
 /// The unit's invocation as systemd's bus holds it.
@@ -126,6 +125,8 @@ fn invocation(unit: &str) -> Option<Invocation> {
             "org.freedesktop.systemd1.Service",
             "ExecStart",
             "Environment",
+            "EnvironmentFiles",
+            "UnsetEnvironment",
         ])
         .timeout(SHOW_TIMEOUT)
         .max_output(MAX_SHOW_OUTPUT)
@@ -165,14 +166,17 @@ struct Property<T> {
 /// the exit code and the status.
 type ExecCommand = (String, Vec<String>, bool, u64, u64, u64, u64, u32, i32, i32);
 
-/// busctl's reply: one line per property, `ExecStart` and `Environment` in
-/// that order. Any other shape is refused.
+/// busctl returns one typed line per requested property, in request order.
 fn parse_invocation(stdout: &[u8]) -> Option<Invocation> {
     let text = std::str::from_utf8(stdout).ok()?;
     let mut lines = text.lines();
     let commands: Property<Vec<ExecCommand>> = serde_json::from_str(lines.next()?).ok()?;
     let environment: Property<Vec<String>> = serde_json::from_str(lines.next()?).ok()?;
-    if lines.next().is_some()
+    let files: Property<Vec<(String, bool)>> = serde_json::from_str(lines.next()?).ok()?;
+    let unset: Property<Vec<String>> = serde_json::from_str(lines.next()?).ok()?;
+    if files.signature != "a(sb)"
+        || unset.signature != "as"
+        || lines.next().is_some()
         || commands.signature != "a(sasbttttuii)"
         || environment.signature != "as"
     {
@@ -185,6 +189,11 @@ fn parse_invocation(stdout: &[u8]) -> Option<Invocation> {
             .map(|command| (command.0, command.1))
             .collect(),
         environment: environment.data,
+        indirect_environment: !files.data.is_empty()
+            || unset
+                .data
+                .iter()
+                .any(|entry| config_variable(entry.split('=').next().unwrap_or_default())),
     })
 }
 
@@ -213,7 +222,12 @@ pub fn probe(binding: &Binding, target: &Target, api_online: bool) -> Lifecycle 
         "active" | "activating" | "reloading"
     );
     if state.available {
-        match target_matches(binding, target, || invocation(&binding.unit)) {
+        match target_matches(
+            binding,
+            target,
+            || invocation(&binding.unit),
+            service_config_path,
+        ) {
             Some(matched) => state.target_match = matched,
             None => state.error = "could not inspect authorized user service".into(),
         }
@@ -246,6 +260,7 @@ fn target_matches(
     binding: &Binding,
     target: &Target,
     invocation: impl FnOnce() -> Option<Invocation>,
+    default_path: impl FnOnce(&str, Option<&str>, &[String]) -> Option<String>,
 ) -> Option<bool> {
     if !target.local || target.config_path.is_empty() {
         return Some(false);
@@ -262,55 +277,137 @@ fn target_matches(
     // has the `:` prefix, which the bus doesn't show: an argument with a `$`
     // has no known value. Such a unit matches nothing, also when its strings
     // name this configuration.
-    let known = |(program, argv): &(String, Vec<String>)| {
-        base(program) == "syncthing" && !argv.iter().any(|argument| argument.contains('$'))
+    let [(program, argv)] = invocation.commands.as_slice() else {
+        return Some(false);
     };
-    if invocation.commands.is_empty() || !invocation.commands.iter().all(known) {
-        return Some(false);
-    }
-    let lists = invocation.commands.iter().map(|(_, argv)| argv.as_slice());
-    if let Some(configured) =
-        invocation_config_path(lists.chain([invocation.environment.as_slice()]))
+    if invocation.indirect_environment
+        || base(program) != "syncthing"
+        || argv.iter().any(|arg| arg.contains('$') || arg == "--")
     {
-        return Some(clean(&configured) == selected);
-    }
-    if !binding.config_path.is_empty() {
         return Some(false);
     }
-    Some(target.automatic)
+    let mut directories = invocation
+        .environment
+        .iter()
+        .filter_map(|field| {
+            field
+                .strip_prefix("STCONFDIR=")
+                .or_else(|| field.strip_prefix("STHOMEDIR="))
+        })
+        .peekable();
+    let explicit_environment = directories.peek().is_some();
+    if directories.any(|dir| !dir.starts_with('/') || join(&[dir, "config.xml"]) != selected) {
+        return Some(false);
+    }
+    match directory_option(argv, &["--config", "--home", "-C", "-H"]) {
+        Ok(Some(dir)) => return Some(join(&[dir, "config.xml"]) == selected),
+        Err(()) => return Some(false),
+        Ok(None) => {}
+    }
+    if !explicit_environment && (!binding.config_path.is_empty() || !target.automatic) {
+        return Some(false);
+    }
+    // --data may supply the required counterpart to STCONFDIR.
+    let Ok(data) = directory_option(argv, &["--data", "-D"]) else {
+        return Some(false);
+    };
+    Some(default_path(program, data, &invocation.environment)? == selected)
 }
 
-/// The config directory an invocation names (`--config`, `--home`, `-C`,
-/// `-H`, with the value as the next argument, after `=` or right after the
-/// option; `STCONFDIR=`/`STHOMEDIR=`), as `<dir>/config.xml`. Each value is
-/// one whole argument, spaces included, and each list (a command's argv, the
-/// environment) is read on its own: an option that ends a list takes no
-/// value from the next.
-fn invocation_config_path<'a>(lists: impl IntoIterator<Item = &'a [String]>) -> Option<String> {
-    for fields in lists {
-        for (index, field) in fields.iter().enumerate() {
-            if matches!(field.as_str(), "--config" | "--home" | "-C" | "-H")
-                && index + 1 < fields.len()
-            {
-                return Some(join(&[fields[index + 1].as_str(), "config.xml"]));
+/// The directory named by separate, joined short, or equals-form arguments.
+/// Conflicting, missing and relative values cannot establish the unit's path.
+fn directory_option<'a>(argv: &'a [String], flags: &[&str]) -> Result<Option<&'a str>, ()> {
+    let mut directory = None;
+    let mut args = argv.iter().skip(1);
+    while let Some(arg) = args.next() {
+        for &flag in flags {
+            let Some(rest) = arg.strip_prefix(flag) else {
+                continue;
+            };
+            let value = if rest.is_empty() {
+                args.next().ok_or(())?.as_str()
+            } else if let Some(value) = rest.strip_prefix('=') {
+                value
+            } else if flag.len() == 2 {
+                rest
+            } else {
+                continue;
+            };
+            if !value.starts_with('/') || directory.is_some_and(|old| old != value) {
+                return Err(());
             }
-            for prefix in [
-                "--config=",
-                "--home=",
-                "-C=",
-                "-H=",
-                "-C",
-                "-H",
-                "STCONFDIR=",
-                "STHOMEDIR=",
-            ] {
-                if let Some(rest) = field.strip_prefix(prefix) {
-                    return Some(join(&[rest, "config.xml"]));
-                }
-            }
+            directory = Some(value);
+            break;
         }
     }
-    None
+    Ok(directory)
+}
+
+fn config_variable(name: &str) -> bool {
+    matches!(
+        name,
+        "HOME"
+            | "XDG_CONFIG_HOME"
+            | "XDG_STATE_HOME"
+            | "XDG_DATA_HOME"
+            | "STCONFDIR"
+            | "STHOMEDIR"
+            | "STDATADIR"
+    )
+}
+
+/// Ask the same installed binary for its default using only path-related
+/// variables from the user manager, overlaid with the unit's environment.
+fn service_config_path(
+    program: &str,
+    data_directory: Option<&str>,
+    unit_environment: &[String],
+) -> Option<String> {
+    let binary = super::gocompat::look_path("syncthing")?;
+    if std::fs::canonicalize(&binary).ok()? != std::fs::canonicalize(program).ok()? {
+        return None;
+    }
+    let output = Bounded::new("busctl")
+        .args([
+            "--user",
+            "--json=short",
+            "get-property",
+            "org.freedesktop.systemd1",
+            "/org/freedesktop/systemd1",
+            "org.freedesktop.systemd1.Manager",
+            "Environment",
+        ])
+        .timeout(SHOW_TIMEOUT)
+        .max_output(MAX_SHOW_OUTPUT)
+        .run()
+        .ok()?;
+    if !output.success() {
+        return None;
+    }
+    let manager: Property<Vec<String>> = serde_json::from_slice(&output.stdout).ok()?;
+    if manager.signature != "as" {
+        return None;
+    }
+    let mut env = BTreeMap::new();
+    for entry in manager.data.iter().chain(unit_environment) {
+        let (name, value) = entry.split_once('=')?;
+        if config_variable(name) {
+            env.insert(name, value);
+        }
+    }
+    if !env.get("HOME")?.starts_with('/')
+        || env.values().any(|v| !v.is_empty() && !v.starts_with('/'))
+    {
+        return None;
+    }
+    let mut command = Bounded::new(binary).env_clear();
+    for (name, value) in env {
+        command = command.env(name, value);
+    }
+    if let Some(dir) = data_directory {
+        command = command.env("STDATADIR", dir);
+    }
+    super::discovery::config_path_from(command)
 }
 
 #[cfg(test)]
@@ -345,44 +442,36 @@ mod tests {
     fn command(fields: &[&str]) -> Invocation {
         Invocation {
             commands: vec![(fields[0].to_string(), lists(&[fields]).remove(0))],
-            environment: Vec::new(),
+            ..Invocation::default()
         }
     }
 
     #[test]
     fn invocations_name_their_config_directory() {
-        let path =
-            |fields: &[&[&str]]| invocation_config_path(lists(fields).iter().map(Vec::as_slice));
-        let d = Some("/d/config.xml".to_string());
-        assert_eq!(path(&[&["/usr/bin/syncthing", "serve", "--home", "/d"]]), d);
-        assert_eq!(path(&[&["syncthing", "--config=/d/"]]), d);
-        assert_eq!(path(&[&["syncthing", "-C/d"]]), d);
-        assert_eq!(path(&[&["syncthing", "-H=/d"]]), d);
-        assert_eq!(path(&[&["syncthing", "-H", "/d"]]), d);
-        assert_eq!(
-            path(&[&["/usr/bin/syncthing", "serve"], &["STHOMEDIR=/e"]]),
-            Some("/e/config.xml".into())
-        );
-        // A value is one whole argument: spaces and what follows them belong
-        // to the directory.
-        assert_eq!(
-            path(&[&["syncthing", "--home", "/srv/My Sync", "--no-browser"]]),
-            Some("/srv/My Sync/config.xml".into())
-        );
-        assert_eq!(
-            path(&[&["syncthing", "--home=/srv/Sync -archive"]]),
-            Some("/srv/Sync -archive/config.xml".into())
-        );
-        assert_eq!(
-            path(&[&["syncthing"], &["STHOMEDIR=/srv/My Sync"]]),
-            Some("/srv/My Sync/config.xml".into())
-        );
-        assert_eq!(
-            path(&[&["syncthing", "--config="]]),
-            Some("config.xml".into())
-        );
-        assert_eq!(path(&[&["syncthing", "--home"], &["STNORESTART=1"]]), None);
-        assert_eq!(path(&[&["syncthing", "serve", "--no-browser"], &[]]), None);
+        for (argv, expected) in [
+            (vec!["syncthing", "serve", "--home", "/d"], Ok(Some("/d"))),
+            (vec!["syncthing", "--config=/d/"], Ok(Some("/d/"))),
+            (vec!["syncthing", "-C/d"], Ok(Some("/d"))),
+            (vec!["syncthing", "-H=/d"], Ok(Some("/d"))),
+            (vec!["syncthing", "-H", "/d"], Ok(Some("/d"))),
+            (
+                vec!["syncthing", "--home", "/srv/My Sync", "--no-browser"],
+                Ok(Some("/srv/My Sync")),
+            ),
+            (
+                vec!["syncthing", "--home=/srv/Sync -archive"],
+                Ok(Some("/srv/Sync -archive")),
+            ),
+            (vec!["syncthing", "--home"], Err(())),
+            (vec!["syncthing", "--config="], Err(())),
+            (vec!["syncthing", "serve", "--no-browser"], Ok(None)),
+        ] {
+            let argv: Vec<_> = argv.into_iter().map(str::to_owned).collect();
+            assert_eq!(
+                directory_option(&argv, &["--config", "--home", "-C", "-H"]),
+                expected
+            );
+        }
     }
 
     #[test]
@@ -392,7 +481,10 @@ mod tests {
             r#"["/usr/bin/syncthing","serve","--home","/srv/My Sync"],false,0,0,0,0,0,0,0]]}"#,
             "\n",
             r#"{"type":"as","data":["STHOMEDIR=/srv/My Sync"]}"#,
-            "\n"
+            "\n",
+            r#"{"type":"a(sb)","data":[]}"#,
+            "\n",
+            r#"{"type":"as","data":[]}"#
         );
         assert_eq!(
             parse_invocation(reply.as_bytes()),
@@ -401,7 +493,7 @@ mod tests {
                 ..command(&["/usr/bin/syncthing", "serve", "--home", "/srv/My Sync"])
             })
         );
-        let empty = "{\"type\":\"a(sasbttttuii)\",\"data\":[]}\n{\"type\":\"as\",\"data\":[]}\n";
+        let empty = "{\"type\":\"a(sasbttttuii)\",\"data\":[]}\n{\"type\":\"as\",\"data\":[]}\n{\"type\":\"a(sb)\",\"data\":[]}\n{\"type\":\"as\",\"data\":[]}\n";
         assert_eq!(
             parse_invocation(empty.as_bytes()),
             Some(Invocation::default())
@@ -455,7 +547,9 @@ mod tests {
             automatic: true,
         };
         let matches = |binding: &Binding, target: &Target, fields| {
-            target_matches(binding, target, argv(fields))
+            target_matches(binding, target, argv(fields), |_, _, _| {
+                Some("/s/config.xml".into())
+            })
         };
         assert_eq!(
             matches(&binding, &target, &["syncthing", "serve"]),
@@ -522,7 +616,12 @@ mod tests {
         );
         // A unit without a command runs no Syncthing.
         assert_eq!(
-            target_matches(&binding, &target, || Some(Invocation::default())),
+            target_matches(
+                &binding,
+                &target,
+                || Some(Invocation::default()),
+                |_, _, _| None
+            ),
             Some(false)
         );
         // An argument with a `$` is known only when systemd starts the unit:

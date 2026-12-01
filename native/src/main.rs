@@ -102,8 +102,11 @@
 //!   --property=ActiveState --property=UnitFileState --property=FragmentPath`
 //!   and `busctl --user --json=short get-property org.freedesktop.systemd1
 //!   <unit object path> org.freedesktop.systemd1.Service ExecStart
-//!   Environment` (3 s each) and `systemctl --user start|stop <unit>` (10 s),
-//!   only for the authorized unit; `syncthing paths` during discovery. Each
+//!   Environment EnvironmentFiles UnsetEnvironment` (3 s each). Resolving a
+//!   default reads the manager's Environment and runs `syncthing paths` with
+//!   its directory variables and the unit's overrides. Discovery also uses
+//!   `syncthing paths`. Only the authorized unit can receive
+//!   `systemctl --user start|stop <unit>` (10 s). Each subprocess
 //!   gets stdin `/dev/null`, its own process group (killed as a group on
 //!   timeout), death with this process, and its output captured, capped at
 //!   64 KiB and never shown.
