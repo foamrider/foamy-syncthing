@@ -513,6 +513,7 @@ fn daemon_mode(argv: &[String]) -> bool {
             }
             serve_flags = true;
         } else {
+            let attached = value.is_some();
             let value = value.or_else(|| args.next().map(String::as_str));
             let Some(value) = value else {
                 return false;
@@ -522,7 +523,7 @@ fn daemon_mode(argv: &[String]) -> bool {
                     value.parse::<i64>().is_ok()
                 }
                 "--db-maintenance-interval" | "--db-delete-retention-interval" => {
-                    database_interval(value)
+                    (attached || !value.starts_with('-')) && database_interval(value)
                 }
                 "--log-level" => matches!(
                     value.to_ascii_uppercase().as_str(),
@@ -589,11 +590,22 @@ fn database_interval(value: &str) -> bool {
         } else {
             return false;
         };
-        // Keep the fraction in nanoseconds and discard sub-nanosecond precision.
-        let nanos = fraction
-            .bytes()
-            .rev()
-            .fold(0u128, |n, b| (u128::from(b - b'0') * unit + n) / 10);
+        // Match Go time.ParseDuration: keep the representable decimal prefix,
+        // then convert with the same floating-point rounding before the range check.
+        let mut digits = 0u64;
+        let mut scale = 1.0f64;
+        for byte in fraction.bytes() {
+            if digits > i64::MAX as u64 / 10 {
+                break;
+            }
+            let next = digits * 10 + u64::from(byte - b'0');
+            if next > 1u64 << 63 {
+                break;
+            }
+            digits = next;
+            scale *= 10.0;
+        }
+        let nanos = (digits as f64 * (unit as f64 / scale)) as u128;
         total += u128::from(integer) * unit + nanos;
         if total > limit {
             return false;

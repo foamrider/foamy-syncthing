@@ -699,7 +699,7 @@ class LifecycleTests(CoreTest):
             ({"Environment": ["STHOMEDIR=" + str(core.config_dir)]}, True),
             ({"ExecStart": ["/usr/bin/syncthing", "serve", "-H", "/srv/x"]}, False),
             ({"ExecStart": ["/usr/bin/syncthing", "serve", "-C" + str(core.config_dir)]}, True),
-            ({"ExecStart": ["/usr/bin/syncthing", "--config", "/srv/x"]}, False),
+            ({"ExecStart": ["/usr/bin/syncthing", "serve", "--config", "/srv/x"]}, False),
             ({"LoadState": "not-found"}, False),
             ({"FragmentPath": ""}, False),
         ]:
@@ -811,6 +811,15 @@ class LifecycleTests(CoreTest):
                 ["/usr/bin/syncthing", "serve", "--home", home, "--version"],
                 ["/usr/bin/syncthing", "serve", "--home", home, "--invalid-option"],
                 ["/usr/bin/syncthing", "serve", "--home", home, "--db-maintenance-interval=oops"],
+                ["/usr/bin/syncthing", "serve", "--home", home, "--db-maintenance-interval", "-1h"],
+                ["/usr/bin/syncthing", "serve", "--home", home, "--db-delete-retention-interval", "-1h"],
+                [
+                    "/usr/bin/syncthing",
+                    "serve",
+                    "--home",
+                    home,
+                    "--db-maintenance-interval=9223372036854775807ns.999999999999999999ns",
+                ],
                 ["/usr/bin/syncthing", "serve", "--home", home, "--db-maintenance-interval=9223372036854775808ns"],
                 ["/usr/bin/syncthing", "serve", "--home", home, "--data", home],
             )
@@ -830,7 +839,7 @@ class LifecycleTests(CoreTest):
                         "--home",
                         home,
                         "--log-level=INFO",
-                        "--db-maintenance-interval=24h",
+                        "--db-maintenance-interval=24h" if not mode else "--db-maintenance-interval=-1h",
                         "--db-delete-retention-interval",
                         "1h30m",
                         "--no-browser",
@@ -1021,12 +1030,12 @@ class LifecycleTests(CoreTest):
             core,
             [
                 (
-                    {"ExecStart": ["/usr/bin/syncthing", "$ARGS"], "Environment": ["ARGS=serve --home /srv/other"]},
+                    {"ExecStart": syncthing + ["$ARGS"], "Environment": ["ARGS=--home /srv/other"]},
                     EXTERNAL,
                 ),
                 ({"Environment": [f"STHOMEDIR={home}"]}, MANAGED),
                 (
-                    {"ExecStart": ["/usr/bin/syncthing", "${ARGS}"], "Environment": [f"ARGS=serve --home {home}"]},
+                    {"ExecStart": syncthing + ["${ARGS}"], "Environment": [f"ARGS=--home {home}"]},
                     EXTERNAL,
                 ),
                 ({"Environment": [f"STHOMEDIR={home}"]}, MANAGED),
