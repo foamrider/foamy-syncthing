@@ -20,6 +20,7 @@ use std::collections::BTreeMap;
 use std::fs::{self, File};
 use std::os::unix::fs::MetadataExt;
 use std::path::Path;
+use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use super::client::SystemPaths;
@@ -49,6 +50,12 @@ pub struct Target {
     pub config_path: String,
     pub local: bool,
     pub automatic: bool,
+}
+
+impl Target {
+    fn matches_api_config(&self, paths: &SystemPaths) -> bool {
+        valid_api_path(&paths.config) && clean(&paths.config) == clean(&self.config_path)
+    }
 }
 
 /// `^[A-Za-z0-9_.@:-]+[.]service$`
@@ -220,22 +227,26 @@ pub struct Definition {
     invocation: Invocation,
 }
 
-#[derive(Default)]
+#[derive(Clone, Default)]
 pub struct Observation {
     pub definition: Option<Definition>,
-    verified: Option<VerifiedDaemon>,
+    verified: Option<Arc<VerifiedDaemon>>,
     pub external: bool,
 }
 
 impl Observation {
-    pub fn check_device(&mut self, device: &str) {
-        if self
-            .verified
+    pub fn conflicts_with_device(&self, device: &str) -> bool {
+        self.verified
             .as_ref()
             .is_some_and(|last| last.device != device)
-        {
-            self.distrust();
-        }
+    }
+
+    pub fn conflicts_with_paths(&self, paths: &SystemPaths, target: &Target) -> bool {
+        !target.matches_api_config(paths)
+            || self
+                .verified
+                .as_ref()
+                .is_some_and(|last| last.lock_file != paths.lock_file)
     }
 
     pub fn has_verified_daemon(&self) -> bool {
@@ -283,7 +294,7 @@ pub fn probe(
     );
     if state.active
         && let Some((paths, _)) = paths
-        && (!valid_api_path(&paths.config) || clean(&paths.config) != clean(&target.config_path))
+        && !target.matches_api_config(paths)
     {
         // A different authenticated config is conclusive. Do not inspect the unit's process.
         observation.verified = None;
@@ -321,7 +332,7 @@ pub fn probe(
                     unit.environment = running_environment(&main, get("InvocationID"), &unit)?;
                     identity = VerifiedDaemon::from_paths(
                         paths,
-                        observation.verified.as_ref(),
+                        observation.verified.as_deref(),
                         &main,
                         pid,
                         get("InvocationID"),
@@ -372,7 +383,7 @@ pub fn probe(
         } else {
             state.error = "could not inspect authorized user service".into();
         }
-        observation.verified = identity.filter(|_| state.target_match);
+        observation.verified = identity.filter(|_| state.target_match).map(Arc::new);
     } else {
         observation.verified = None;
     }

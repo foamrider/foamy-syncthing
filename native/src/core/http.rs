@@ -620,8 +620,15 @@ impl Transport {
         let complete = if status == 204 || status == 304 {
             true
         } else if chunked {
-            read_chunked(&mut connection.reader, &mut body, max_body)
-                .map_err(|e| (io_failure(&e), true))?
+            read_chunked(&mut connection.reader, &mut body, max_body).map_err(|error| {
+                // Once chunk framing has started, premature EOF is a malformed response.
+                let failure = if error.kind() == io::ErrorKind::UnexpectedEof {
+                    Failure::Malformed
+                } else {
+                    io_failure(&error)
+                };
+                (failure, true)
+            })?
         } else if let Some(length) = length {
             let length = length.map_err(|_| (Failure::Malformed, true))?;
             let wanted = length.min(max_body as u64 + 1);
@@ -777,14 +784,14 @@ fn read_chunked<R: BufRead>(reader: &mut R, body: &mut Vec<u8>, max: usize) -> i
         // Over the cap: keep one byte more than allowed and stop (no
         // arithmetic on the peer's size can wrap).
         let room = (max + 1).saturating_sub(body.len());
-        if size > room {
-            (&mut *reader).take(room as u64).read_to_end(body)?;
-            return Ok(false);
-        }
+        let wanted = size.min(room);
         let before = body.len();
-        (&mut *reader).take(size as u64).read_to_end(body)?;
-        if body.len() - before != size {
+        (&mut *reader).take(wanted as u64).read_to_end(body)?;
+        if body.len() - before != wanted {
             return Err(invalid());
+        }
+        if body.len() > max {
+            return Ok(false);
         }
         let mut end = [0u8; 2];
         reader.read_exact(&mut end)?;
@@ -838,6 +845,11 @@ mod tests {
             (
                 &b"HTTP/1.1 200 OK\r\nContent-Length: 100000\r\n\r\n"[..],
                 &b" "[..],
+            ),
+            // The oversized chunk has yet to deliver even the bounded prefix.
+            (
+                &b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\nffffffffffffffff\r\n"[..],
+                &b"x"[..],
             ),
         ] {
             let transport = trickler(first, piece);
@@ -1024,9 +1036,9 @@ mod tests {
         assert!(!result.unwrap());
         assert_eq!(body, b"abcd");
         // A size near usize::MAX can't wrap the check or allocate.
-        let (result, body) = chunked(b"ffffffffffffffff\r\nab", 3);
+        let (result, body) = chunked(b"ffffffffffffffff\r\nabcd", 3);
         assert!(!result.unwrap());
-        assert_eq!(body, b"ab");
+        assert_eq!(body, b"abcd");
         // Trailers up to 8 KiB in all are read and dropped.
         let mut trailers = b"1\r\na\r\n0\r\n".to_vec();
         trailers.extend_from_slice(format!("X: {}\r\n\r\n", "y".repeat(8180)).as_bytes());
@@ -1187,6 +1199,20 @@ mod tests {
             port,
         };
         Transport::new(address, None)
+    }
+
+    #[test]
+    fn truncated_chunks_are_malformed() {
+        for chunk in [
+            b"3\r\nabc".as_slice(),
+            b"3\r\nabc\r",
+            b"ffffffffffffffff\r\nab",
+        ] {
+            let mut reply = b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n".to_vec();
+            reply.extend_from_slice(chunk);
+            let result = replies(reply).request("GET", "/", &[], None, Duration::from_secs(5), 3);
+            assert!(matches!(result, Err(Failure::Malformed)), "{chunk:?}");
+        }
     }
 
     #[test]

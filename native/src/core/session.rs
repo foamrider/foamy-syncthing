@@ -4,7 +4,7 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Mutex, MutexGuard};
+use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::{Duration, Instant};
 
 use super::client::{self, Client, Code};
@@ -18,24 +18,34 @@ pub struct Operational {
     pub refresh_interval: Duration,
 }
 
+#[derive(Clone, Default)]
+struct Hydration {
+    observation: systemd::Observation,
+    /// Version reads are cached by device and start time until a disconnect.
+    version: Option<(String, String)>,
+}
+
+#[derive(Default)]
+pub(super) struct RefreshState {
+    cache: Hydration,
+    superseded: Arc<AtomicBool>,
+}
+
 pub struct Session {
     pub client: Client,
     pub target: systemd::Target,
     pub expected_device_id: String,
     pub binding: Binding,
     executable: String,
-    /// Serializes refreshes; holds Syncshell's `externalLatched`.
-    refresh: Mutex<systemd::Observation>,
+    /// Ordinary refreshes share one worker slot. Only lifecycle actions can supersede them.
+    ordinary_refresh: Mutex<()>,
+    refresh: Mutex<RefreshState>,
     /// Serializes actions.
     pub action: Mutex<()>,
     state: Mutex<Published>,
     config: Mutex<Operational>,
     config_changed: AtomicBool,
     pub activity: Mutex<super::activity::Activities>,
-    /// This Syncthing's version, keyed by its device ID and start time: read
-    /// once per connection (dropped when the connection fails) and per
-    /// Syncthing restart, not on every refresh. "" when the read failed.
-    version: Mutex<Option<(String, String)>>,
 }
 
 fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
@@ -64,13 +74,13 @@ impl Session {
             expected_device_id,
             binding,
             executable,
+            ordinary_refresh: Mutex::new(()),
             refresh: Mutex::default(),
             action: Mutex::new(()),
             state: Mutex::new(Published::default()),
             config: Mutex::new(config),
             config_changed: AtomicBool::new(false),
             activity: Mutex::new(super::activity::Activities::default()),
-            version: Mutex::new(None),
         }
     }
 
@@ -93,34 +103,71 @@ impl Session {
 
     /// Rebuilds the authoritative state; the error is the refresh's own.
     pub fn refresh(&self) -> (Published, Option<client::Error>) {
-        let mut observation = lock(&self.refresh);
-        let (snapshot, error) = self.hydrate(&mut observation, &self.client, None);
-        observation.definition = None;
+        let _ordinary = lock(&self.ordinary_refresh);
+        let (mut cache, superseded) = self.begin_refresh();
+        let client = self.client.while_current(superseded.clone());
+        let (snapshot, error) = self.hydrate(&mut cache, &client, None, Some(&superseded));
+        let mut state = lock(&self.refresh);
+        if superseded.load(Ordering::Acquire) {
+            return (self.current(), error);
+        }
+        cache.observation.definition = None;
+        state.cache = cache;
         (self.publish(snapshot), error)
     }
 
-    /// A background hydration may be waiting on another service. Action
-    /// verification never waits for that refresh past its own deadline.
-    pub fn refresh_until(
+    fn begin_refresh(&self) -> (Hydration, Arc<AtomicBool>) {
+        let state = lock(&self.refresh);
+        (state.cache.clone(), state.superseded.clone())
+    }
+
+    /// Keep new background work behind the action, from verification through confirmation.
+    /// An ordinary refresh only takes this lock to check out or commit its evidence.
+    pub(super) fn begin_lifecycle(&self) -> MutexGuard<'_, RefreshState> {
+        let mut state = lock(&self.refresh);
+        state.superseded.store(true, Ordering::Release);
+        state.superseded = Arc::default();
+        state
+    }
+
+    pub(super) fn verify_lifecycle(
         &self,
+        state: &mut RefreshState,
         deadline: Instant,
     ) -> Option<(Published, Option<systemd::Definition>)> {
-        let mut observation = self.refresh.try_lock().ok()?;
         // Reserve time for systemd and the lock check even if an HTTP response stalls.
         let now = Instant::now();
         let client = self
             .client
             .until(now + deadline.saturating_duration_since(now) / 2);
-        let (snapshot, _) = self.hydrate(&mut observation, &client, Some(deadline));
-        Some((self.publish(snapshot), observation.definition.take()))
+        let (snapshot, _) = self.hydrate(&mut state.cache, &client, Some(deadline), None);
+        let result = (
+            self.publish(snapshot),
+            state.cache.observation.definition.take(),
+        );
+        (Instant::now() < deadline).then_some(result)
+    }
+
+    /// Negative evidence takes effect before the next potentially blocking read.
+    /// A superseded response cannot revoke the new owner's evidence.
+    fn distrust(&self, observation: &mut systemd::Observation, superseded: Option<&AtomicBool>) {
+        observation.distrust();
+        if let Some(flag) = superseded {
+            let mut state = lock(&self.refresh);
+            if !flag.load(Ordering::Acquire) {
+                state.cache.observation.distrust();
+            }
+        }
     }
 
     fn hydrate(
         &self,
-        observation: &mut systemd::Observation,
+        cache: &mut Hydration,
         client: &Client,
         deadline: Option<Instant>,
+        superseded: Option<&AtomicBool>,
     ) -> (Snapshot, Option<client::Error>) {
+        let observation = &mut cache.observation;
         let previous = self.current().state;
         let mut snapshot = Snapshot {
             connection: Connection {
@@ -143,12 +190,23 @@ impl Session {
             truncation: previous.truncation,
             ..Snapshot::default()
         };
+        // If a lifecycle action took over during HTTP, skip the remaining local I/O.
+        let probe = |observation: &mut systemd::Observation, online, paths| {
+            if superseded.is_some_and(|flag| flag.load(Ordering::Acquire)) {
+                Lifecycle::default()
+            } else {
+                self.probe_lifecycle(observation, online, paths, deadline)
+            }
+        };
         let failed = |mut snapshot: Snapshot,
                       observation: &mut systemd::Observation,
                       error: client::Error| {
             snapshot.connection.phase = "error".into();
             snapshot.connection.error = Some(public_error(&error));
-            let local = self.probe_lifecycle(observation, false, None, deadline);
+            if !error.code.is_outage() {
+                self.distrust(observation, superseded);
+            }
+            let local = probe(observation, false, None);
             // Once health answered, control through an outage requires the previously
             // authenticated owner. A stopped or explicitly configured replacement cannot qualify.
             snapshot.lifecycle = if error.code.is_outage()
@@ -162,14 +220,14 @@ impl Session {
             (snapshot, Some(error))
         };
         if let Err(error) = client.health() {
-            *lock(&self.version) = None;
+            cache.version = None;
             return failed(snapshot, observation, error);
         }
         snapshot.connection.healthy = true;
         let status = match client.status() {
             Ok(status) => status,
             Err(error) => {
-                *lock(&self.version) = None;
+                cache.version = None;
                 return failed(snapshot, observation, error);
             }
         };
@@ -184,8 +242,10 @@ impl Session {
                 ),
             );
         }
-        observation.check_device(&status.my_id);
-        let hydrated = self.load_authenticated(client, &status);
+        if observation.conflicts_with_device(&status.my_id) {
+            self.distrust(observation, superseded);
+        }
+        let hydrated = Self::load_authenticated(client, &status, &mut cache.version);
         if let Err(error) = &hydrated
             && !error.code.is_outage()
         {
@@ -196,8 +256,10 @@ impl Session {
             Ok(paths) => paths,
             Err(error) => return failed(snapshot, observation, error),
         };
-        snapshot.lifecycle =
-            self.probe_lifecycle(observation, true, Some((&paths, &status.my_id)), deadline);
+        if observation.conflicts_with_paths(&paths, &self.target) {
+            self.distrust(observation, superseded);
+        }
+        snapshot.lifecycle = probe(observation, true, Some((&paths, &status.my_id)));
         observation.external = snapshot.lifecycle.classification == "external";
         let hydrated = match hydrated {
             Ok(hydrated) => hydrated,
@@ -229,9 +291,12 @@ impl Session {
     }
 
     /// The version is decoration: a failed read leaves it empty, never an error.
-    fn syncthing_version(&self, client: &Client, status: &client::SystemStatus) -> String {
+    fn syncthing_version(
+        client: &Client,
+        status: &client::SystemStatus,
+        cached: &mut Option<(String, String)>,
+    ) -> String {
         let key = format!("{}\n{}", status.my_id, status.start_time);
-        let mut cached = lock(&self.version);
         if let Some((cached_key, version)) = cached.as_ref()
             && *cached_key == key
         {
@@ -246,11 +311,11 @@ impl Session {
     }
 
     fn load_authenticated(
-        &self,
         client: &Client,
         status: &client::SystemStatus,
+        cached: &mut Option<(String, String)>,
     ) -> Result<Hydrated, client::Error> {
-        let version = self.syncthing_version(client, status);
+        let version = Self::syncthing_version(client, status, cached);
         let devices = client.devices()?;
         let folders = client.folders()?;
         let connections = client.connections()?;
@@ -318,24 +383,29 @@ impl Session {
 
     /// The scheduled lifecycle probe between refreshes.
     pub fn refresh_lifecycle(&self) -> Published {
-        let mut observation = lock(&self.refresh);
+        let _ordinary = lock(&self.ordinary_refresh);
+        let (mut cache, superseded) = self.begin_refresh();
         let current = self.current();
         if current.revision == 0 {
             return current;
         }
         let state = self.probe_lifecycle(
-            &mut observation,
+            &mut cache.observation,
             current.state.connection.online,
             None,
             None,
         );
+        let mut refresh = lock(&self.refresh);
+        if superseded.load(Ordering::Acquire) {
+            return self.current();
+        }
+        cache.observation.definition = None;
+        refresh.cache = cache;
         let mut published = lock(&self.state);
         if published.state.lifecycle != state {
             published.state.lifecycle = state;
             published.revision += 1;
         }
-        observation.definition = None;
-        drop(observation);
         published.clone()
     }
 

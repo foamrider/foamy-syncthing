@@ -373,7 +373,8 @@ impl Session {
     /// refreshes (every 200 ms) until the unit reaches the state.
     fn lifecycle_action(&self, name: &str) -> ActionResult {
         let before = Instant::now() + Duration::from_secs(10);
-        let Some((published, original)) = self.verify_lifecycle(before) else {
+        let mut refresh = self.begin_lifecycle();
+        let Some((published, original)) = self.verify_lifecycle(&mut refresh, before) else {
             return lifecycle_timeout();
         };
         let state = &published.state.lifecycle;
@@ -403,7 +404,7 @@ impl Session {
         }
         let deadline = Instant::now() + Duration::from_secs(10);
         loop {
-            let Some((published, observed)) = self.verify_lifecycle(deadline) else {
+            let Some((published, observed)) = self.verify_lifecycle(&mut refresh, deadline) else {
                 return lifecycle_timeout();
             };
             let state = &published.state.lifecycle;
@@ -428,20 +429,6 @@ impl Session {
                 Duration::from_millis(200).min(deadline.saturating_duration_since(Instant::now())),
             );
         }
-    }
-    fn verify_lifecycle(
-        &self,
-        deadline: Instant,
-    ) -> Option<(Published, Option<systemd::Definition>)> {
-        while Instant::now() < deadline {
-            if let Some(published) = self.refresh_until(deadline) {
-                return (Instant::now() < deadline).then_some(published);
-            }
-            thread::sleep(
-                Duration::from_millis(20).min(deadline.saturating_duration_since(Instant::now())),
-            );
-        }
-        None
     }
 }
 

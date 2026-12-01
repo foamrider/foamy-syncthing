@@ -7,6 +7,7 @@
 use std::collections::BTreeMap;
 use std::fmt;
 use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 
 use serde::de::{DeserializeOwned, Deserializer};
@@ -158,6 +159,7 @@ pub struct Client {
     transport: Arc<Transport>,
     api_key: Arc<ApiKey>,
     deadline: Option<Instant>,
+    superseded: Option<Arc<AtomicBool>>,
     /// `http` or `https`, for same-origin redirect checks.
     scheme: &'static str,
     /// The sanitized target endpoint (`http://…`, `https://…`, `unix://…`).
@@ -396,6 +398,7 @@ impl Client {
             transport: transport.into(),
             api_key: api_key.into(),
             deadline: None,
+            superseded: None,
             scheme,
             endpoint,
         }
@@ -405,6 +408,14 @@ impl Client {
     pub fn until(&self, deadline: Instant) -> Self {
         Self {
             deadline: Some(deadline),
+            ..self.clone()
+        }
+    }
+
+    /// A superseded refresh finishes at most its already-started HTTP exchange.
+    pub fn while_current(&self, superseded: Arc<AtomicBool>) -> Self {
+        Self {
+            superseded: Some(superseded),
             ..self.clone()
         }
     }
@@ -446,6 +457,13 @@ impl Client {
             }
             if authenticated {
                 headers.push(("X-API-Key", &self.api_key.0));
+            }
+            if self
+                .superseded
+                .as_ref()
+                .is_some_and(|flag| flag.load(Ordering::Acquire))
+            {
+                return Err(Error::new(Code::Timeout, "request superseded"));
             }
             let mut left = budget.take()?;
             if let Some(deadline) = self.deadline {

@@ -1183,6 +1183,80 @@ class LifecycleTests(CoreTest):
         self.assertTrue(result["ok"], result)
         self.assertIn(["systemctl", "--user", "stop", UNIT], core.calls())
 
+    def stall_config_refresh(self, core):
+        core.syncthing.wait_polling()
+        stalled, release, resumed = threading.Event(), threading.Event(), threading.Event()
+        self.addCleanup(release.set)
+
+        def hold(handler, path):
+            if path == "/rest/events" and release.is_set():
+                resumed.set()
+            if path == "/rest/system/paths" and not stalled.is_set():
+                body = json.dumps(core.syncthing.state["paths"]).encode()
+                handler.send_response(200)
+                handler.send_header("Content-Length", str(len(body)))
+                handler.end_headers()
+                handler.wfile.write(body[:1])
+                stalled.set()
+                if release.wait(20):
+                    handler.wfile.write(body[1:])
+                return True
+            return False
+
+        core.syncthing.before_reply = hold
+        core.syncthing.add_event("ConfigSaved", {})
+        self.assertTrue(stalled.wait(5), "ConfigSaved did not reach the paths read")
+        return release, resumed
+
+    def test_stop_supersedes_stalled_config_refresh(self):
+        core = self.core()
+        self.assertEqual(controls(core.ready()["state"]["lifecycle"]), MANAGED)
+        release, resumed = self.stall_config_refresh(core)
+        # The action sees an outage and must verify the original local owner.
+        core.syncthing.down = lambda: True
+        result = core.action("lifecycle.stop", "stop", timeout=13)
+        self.assertTrue(result["ok"], result)
+        self.assertEqual(core.calls().count(["systemctl", "--user", "stop", UNIT]), 1)
+        release.set()
+        self.assertTrue(resumed.wait(5), "event worker did not resume after the late paths reply")
+        core.request("configure", "read-state", config={})
+        state = core.latest_state()
+        self.assertFalse(state["connection"]["online"])
+        self.assertEqual(state["lifecycle"]["activeState"], "inactive")
+
+    def test_stalled_config_refresh_cannot_restore_revoked_owner(self):
+        core = self.core()
+        self.assertEqual(controls(core.ready()["state"]["lifecycle"]), MANAGED)
+        release, resumed = self.stall_config_refresh(core)
+        core.syncthing.overrides[("GET", "/rest/config/devices")] = (403, b"denied")
+        result = core.action("lifecycle.stop", "denied", timeout=13)
+        self.assertEqual(result.get("error", {}).get("code"), "lifecycle_forbidden", result)
+        release.set()
+        self.assertTrue(resumed.wait(5))
+        core.syncthing.down = lambda: True
+        result = core.action("lifecycle.stop", "offline")
+        self.assertEqual(result.get("error", {}).get("code"), "lifecycle_forbidden", result)
+        self.assertNotIn(["systemctl", "--user", "stop", UNIT], core.calls())
+
+    def test_stalled_config_refresh_cannot_authorize_a_replacement(self):
+        for replacement in ("unit", "device"):
+            with self.subTest(replacement=replacement):
+                core = self.core()
+                self.assertEqual(controls(core.ready()["state"]["lifecycle"]), MANAGED)
+                if replacement == "device":
+                    # Only the background refresh sees the authenticated device change.
+                    core.syncthing.overrides[("GET", "/rest/system/status")] = (200, {"myID": OTHER_ID})
+                release, _ = self.stall_config_refresh(core)
+                if replacement == "unit":
+                    core.set_systemctl({})
+                core.syncthing.down = lambda: True
+                result = core.action("lifecycle.stop", "replacement", timeout=13)
+                self.assertEqual(result.get("error", {}).get("code"), "lifecycle_forbidden", result)
+                self.assertNotIn(["systemctl", "--user", "stop", UNIT], core.calls())
+                release.set()
+                core.request("shutdown", "done")
+                core.finish()
+
     def test_offline_default_needs_verified_identity_but_explicit_home_can_stop(self):
         core = self.core(start=False)
         core.syncthing.down = lambda: True
