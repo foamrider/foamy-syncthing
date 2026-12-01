@@ -810,6 +810,8 @@ class LifecycleTests(CoreTest):
                 ["/usr/bin/syncthing", "--home", home, "paths"],
                 ["/usr/bin/syncthing", "serve", "--home", home, "--version"],
                 ["/usr/bin/syncthing", "serve", "--home", home, "--invalid-option"],
+                ["/usr/bin/syncthing", "serve", "--home", home, "--db-maintenance-interval=oops"],
+                ["/usr/bin/syncthing", "serve", "--home", home, "--db-maintenance-interval=9223372036854775808ns"],
                 ["/usr/bin/syncthing", "serve", "--home", home, "--data", home],
             )
         ):
@@ -822,7 +824,17 @@ class LifecycleTests(CoreTest):
             core.set_systemctl(
                 {
                     "ActiveState": "inactive",
-                    "ExecStart": ["/usr/bin/syncthing", *mode, "--home", home, "--log-level=INFO", "--no-browser"],
+                    "ExecStart": [
+                        "/usr/bin/syncthing",
+                        *mode,
+                        "--home",
+                        home,
+                        "--log-level=INFO",
+                        "--db-maintenance-interval=24h",
+                        "--db-delete-retention-interval",
+                        "1h30m",
+                        "--no-browser",
+                    ],
                 }
             )
             core.request("refresh", str(mode))

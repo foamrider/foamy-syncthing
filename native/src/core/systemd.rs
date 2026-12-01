@@ -521,6 +521,9 @@ fn daemon_mode(argv: &[String]) -> bool {
                 "--log-max-old-files" | "--log-max-size" | "--logflags" => {
                     value.parse::<i64>().is_ok()
                 }
+                "--db-maintenance-interval" | "--db-delete-retention-interval" => {
+                    database_interval(value)
+                }
                 "--log-level" => matches!(
                     value.to_ascii_uppercase().as_str(),
                     "DEBUG" | "INFO" | "WARN" | "ERROR"
@@ -539,6 +542,63 @@ fn daemon_mode(argv: &[String]) -> bool {
             }
             serve_flags = true;
         }
+    }
+    true
+}
+
+// Syncthing accepts Go duration components such as 24h, 1h30m or 0.
+fn database_interval(value: &str) -> bool {
+    let mut remaining = value.strip_prefix(['+', '-']).unwrap_or(value);
+    if remaining == "0" {
+        return true;
+    }
+    let limit = i64::MAX as u128 + u128::from(value.starts_with('-'));
+    let mut total = 0u128;
+    if remaining.is_empty() {
+        return false;
+    }
+    while !remaining.is_empty() {
+        let number_end = remaining
+            .find(|c: char| !c.is_ascii_digit() && c != '.')
+            .unwrap_or(remaining.len());
+        let (number, rest) = remaining.split_at(number_end);
+        let (whole, fraction) = number.split_once('.').unwrap_or((number, ""));
+        if (whole.is_empty() && fraction.is_empty())
+            || !fraction.bytes().all(|b| b.is_ascii_digit())
+        {
+            return false;
+        }
+        let Some((unit, tail)) = [
+            ("ns", 1u128),
+            ("us", 1_000),
+            ("µs", 1_000),
+            ("μs", 1_000),
+            ("ms", 1_000_000),
+            ("s", 1_000_000_000),
+            ("m", 60_000_000_000),
+            ("h", 3_600_000_000_000),
+        ]
+        .into_iter()
+        .find_map(|(name, unit)| rest.strip_prefix(name).map(|tail| (unit, tail))) else {
+            return false;
+        };
+        let integer = if whole.is_empty() {
+            0
+        } else if let Ok(n) = whole.parse::<u64>() {
+            n
+        } else {
+            return false;
+        };
+        // Keep the fraction in nanoseconds and discard sub-nanosecond precision.
+        let nanos = fraction
+            .bytes()
+            .rev()
+            .fold(0u128, |n, b| (u128::from(b - b'0') * unit + n) / 10);
+        total += u128::from(integer) * unit + nanos;
+        if total > limit {
+            return false;
+        }
+        remaining = tail;
     }
     true
 }
