@@ -236,7 +236,7 @@ fn parse_invocation(stdout: &[u8]) -> Option<Invocation> {
         return None;
     }
     // systemd resolves repeated Environment= assignments before exporting this
-    // property. A typed but ambiguous directory list is an unsupported definition.
+    // property. A typed but unsupported directory list still describes a unit change.
     let directories = directory_environment(environment.data.iter().map(String::as_bytes))?;
     Some(Invocation {
         commands: commands
@@ -244,7 +244,7 @@ fn parse_invocation(stdout: &[u8]) -> Option<Invocation> {
             .into_iter()
             .map(|command| (command.0, command.1))
             .collect(),
-        unsupported_environment: directories.duplicate
+        unsupported_environment: directories.unsupported
             || !files.data.is_empty()
             || unset
                 .data
@@ -629,7 +629,8 @@ pub fn probe(
         };
         // Even an unreadable process may have exited between show and /proc.
         // An incomplete match cannot establish a persistent external classification.
-        let after = confirm_unit(&properties, observation, confirmed_outside);
+        let external_confirmed = confirmed_outside || (stopped && authenticated.is_some());
+        let after = confirm_unit(&properties, observation, external_confirmed);
         if let Some(properties) = &after {
             state.unit_file_state = enablement(properties);
         }
@@ -1549,18 +1550,18 @@ fn running_environment(
         owner_changed();
         return None;
     }
-    directory_environment(fields)?.unique()
+    directory_environment(fields)?.into_supported()
 }
 
 #[derive(Default)]
 struct DirectoryEnvironment {
     values: BTreeMap<String, String>,
-    duplicate: bool,
+    unsupported: bool,
 }
 
 impl DirectoryEnvironment {
-    fn unique(self) -> Option<BTreeMap<String, String>> {
-        (!self.duplicate).then_some(self.values)
+    fn into_supported(self) -> Option<BTreeMap<String, String>> {
+        (!self.unsupported).then_some(self.values)
     }
 }
 
@@ -1580,9 +1581,10 @@ fn directory_environment<'a>(
         if config_variable(name) {
             let value = std::str::from_utf8(value).ok()?;
             if value.chars().any(char::is_control) {
-                return None;
+                environment.unsupported = true;
+                continue;
             }
-            environment.duplicate |= environment
+            environment.unsupported |= environment
                 .values
                 .insert(name.to_owned(), value.to_owned())
                 .is_some();
@@ -1606,7 +1608,7 @@ fn manager_environment(inspection: &Inspection) -> Option<BTreeMap<String, Strin
         if manager.signature != "as" {
             return None;
         }
-        directory_environment(manager.data.iter().map(String::as_bytes))?.unique()
+        directory_environment(manager.data.iter().map(String::as_bytes))?.into_supported()
     })
 }
 

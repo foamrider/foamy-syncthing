@@ -1410,12 +1410,19 @@ class LifecycleTests(CoreTest):
                 core.finish()
 
     def test_stopped_external_confirmation_reports_current_enablement(self):
-        core = self.core(systemctl={"ActiveState": "inactive", "after_show": {"UnitFileState": "disabled"}})
-        state = core.ready()["state"]["lifecycle"]
-        self.assertEqual((state["unitFileState"], state.get("error"), controls(state)), ("disabled", None, EXTERNAL))
-        core.syncthing.down = lambda: True
-        core.request("refresh", "offline")
-        self.assertFalse(core.latest_state()["lifecycle"]["canStart"])
+        change = {"UnitFileState": "disabled"}
+        for after_show in (change, {"after_show": change}):
+            with self.subTest(after_show=after_show):
+                core = self.core(systemctl={"ActiveState": "inactive", "after_show": after_show})
+                state = core.ready()["state"]["lifecycle"]
+                self.assertEqual(
+                    (state["unitFileState"], state.get("error"), controls(state)), ("disabled", None, EXTERNAL)
+                )
+                core.syncthing.down = lambda: True
+                core.request("refresh", "offline")
+                self.assertFalse(core.latest_state()["lifecycle"]["canStart"])
+                core.request("shutdown", "done")
+                core.finish()
 
     def test_completed_definition_conflicts_survive_a_confirmation_timeout(self):
         for change, recover in (
@@ -1425,6 +1432,7 @@ class LifecycleTests(CoreTest):
             ({"ExecStart": ["/absent/syncthing", "serve"]}, False),
             ({"Environment": ["STHOMEDIR=/first", "STHOMEDIR=/second"]}, False),
             ({"Environment": ["STHOMEDIR=/second"]}, False),
+            ({"Environment": ["STHOMEDIR=/with\ttab"]}, False),
             ({"MainPID": "unknown"}, True),
             ({"Environment": ["malformed"]}, True),
             ({"busctl": "fail"}, True),
