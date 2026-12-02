@@ -24,7 +24,7 @@ use std::path::Path;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-use super::client::{Client, SystemPaths};
+use super::client::{self, Client, SystemPaths};
 use foamy_helper::child::Bounded;
 use foamy_helper::io::{read_limited, read_limited_string};
 use rustix::fs::{AtFlags, Dir, Mode, OFlags, StatxFlags, open, openat, statat, statx};
@@ -325,7 +325,7 @@ pub fn probe(
     observation: &mut Observation,
     inspection: &Inspection,
     revoke: &dyn Fn(Revocation),
-) -> Lifecycle {
+) -> (Lifecycle, Option<client::Error>) {
     let paths = authenticated.as_ref().map(|api| (api.paths, api.device));
     observation.definition = None;
     let mut state = Lifecycle {
@@ -336,11 +336,11 @@ pub fn probe(
         ..Lifecycle::default()
     };
     if !binding.authorized || !valid_unit(&binding.unit) {
-        return state;
+        return (state, None);
     }
     let Some(properties) = show(&binding.unit, inspection) else {
         state.error = "could not inspect authorized user service".into();
-        return state;
+        return (state, None);
     };
     let invalidate = |observation: &mut Observation, why| {
         observation.revoke(why);
@@ -363,10 +363,53 @@ pub fn probe(
     {
         // A different authenticated config is conclusive. Do not inspect the unit's process.
         observation.verified = None;
-        return state;
+        return (state, None);
     }
     let stopped =
         matches!(state.active_state.as_str(), "inactive" | "failed") && get("MainPID") == "0";
+    let confirm_unit = |observation: &mut Observation| {
+        show(&binding.unit, inspection).is_some_and(|after| {
+            if after == properties {
+                return true;
+            }
+            let replaced = ["LoadState", "FragmentPath", "MainPID", "InvocationID"]
+                .iter()
+                .any(|key| after.get(*key) != properties.get(*key));
+            if let Some(why) = observation
+                .unit_revocation(&after)
+                .or(replaced.then_some(Revocation::UnitChanged))
+            {
+                invalidate(observation, why);
+            }
+            inspection.failed(InspectionFailure::Unavailable);
+            false
+        })
+    };
+    // A running endpoint belongs to another daemon only if the unit stayed stopped
+    // across its reply. This evidence is independent of the unit's launch arguments.
+    if stopped && let Some(api) = &authenticated {
+        let reply = api.client.status().and_then(|status| {
+            if status.my_id == api.device {
+                Ok(())
+            } else {
+                Err(client::Error::new(
+                    client::Code::Identity,
+                    "Syncthing device identity changed during service inspection",
+                ))
+            }
+        });
+        if let Err(error) = reply {
+            if !error.code.is_outage() {
+                invalidate(observation, Revocation::External);
+            }
+            return (state, Some(error));
+        }
+        if !confirm_unit(observation) {
+            state.error = "could not inspect authorized user service".into();
+            return (state, None);
+        }
+        invalidate(observation, Revocation::External);
+    }
     if state.available && (state.active || stopped) {
         let mut identity = None;
         let mut definition = None;
@@ -393,8 +436,19 @@ pub fn probe(
                 });
                 if state.active {
                     let pid = get("MainPID").parse::<u32>().ok().filter(|pid| *pid != 0)?;
-                    let main = File::open(format!("/proc/{pid}")).ok()?;
-                    unit.environment = running_environment(&main, get("InvocationID"), &unit)?;
+                    let main = File::open(format!("/proc/{pid}"))
+                        .inspect_err(|error| {
+                            if error.kind() == std::io::ErrorKind::NotFound {
+                                invalidate(observation, Revocation::UnitChanged);
+                            } else {
+                                inspection.failed(InspectionFailure::Unavailable);
+                            }
+                        })
+                        .ok()?;
+                    unit.environment =
+                        running_environment(&main, get("InvocationID"), &unit, || {
+                            invalidate(observation, Revocation::UnitChanged);
+                        })?;
                     let changed = Cell::new(false);
                     identity = VerifiedDaemon::from_paths(
                         paths,
@@ -449,65 +503,30 @@ pub fn probe(
                 }
             },
         );
-        // The earlier API reply may have come from this daemon just before it
-        // stopped. Establish overlap with an authenticated reply between unit reads.
-        let mut answered_while_stopped = false;
-        if stopped && let Some(api) = &authenticated {
-            match api.client.status() {
-                Ok(_) => answered_while_stopped = true,
-                Err(error) if !error.code.is_outage() => {
-                    invalidate(observation, Revocation::External)
-                }
-                Err(_) => (),
-            }
-        }
-        // A changing snapshot cannot confirm an action. Only a change to the
-        // unit or its owner invalidates the evidence used by the next probe.
-        if let Some(matched) = matched
-            && (!matched && !stopped
-                || show(&binding.unit, inspection).is_some_and(|after| {
-                    if after == properties {
-                        return true;
-                    }
-                    let replaced = ["LoadState", "FragmentPath", "MainPID", "InvocationID"]
-                        .iter()
-                        .any(|key| {
-                            after.get(*key).is_some_and(|value| {
-                                !value.is_empty() && Some(value) != properties.get(*key)
-                            })
-                        });
-                    if let Some(why) = observation
-                        .unit_revocation(&after)
-                        .or(replaced.then_some(Revocation::UnitChanged))
-                    {
-                        invalidate(observation, why);
-                    }
-                    inspection.failed(InspectionFailure::Unavailable);
-                    false
-                }))
-        {
-            if answered_while_stopped {
-                invalidate(observation, Revocation::External);
-            }
+        // Even an unreadable process may have exited between show and /proc.
+        // An incomplete match cannot establish a persistent external classification.
+        let stable = confirm_unit(observation);
+        if stable && let Some(matched) = matched {
             state.target_match = matched;
             if matched || stopped {
                 observation.definition = definition;
             }
+            if state.active && paths.is_some() {
+                observation.external = !matched;
+            }
         } else {
+            inspection.failed(InspectionFailure::Unavailable);
             state.error = "could not inspect authorized user service".into();
         }
-        if inspection.failure.get().is_none() {
+        if inspection.failure.get().is_none() && !inspection.timed_out() {
             observation.verified = identity.filter(|_| state.target_match).map(Arc::new);
         }
     } else {
         observation.verified = None;
     }
-    if paths.is_some() && state.active && inspection.failure.get().is_none() {
-        observation.external = !state.target_match;
-    }
     if api_online && (!state.active || !state.target_match) {
         state.classification = "external".into();
-        return state;
+        return (state, None);
     }
     if state.active {
         state.classification = if api_online {
@@ -517,14 +536,14 @@ pub fn probe(
         }
         .into();
         state.can_control = state.target_match;
-        return state;
+        return (state, None);
     }
     if state.target_match {
         state.classification = "stopped-candidate".into();
         state.can_control = true;
         state.can_start = true;
     }
-    state
+    (state, None)
 }
 
 /// Whether the unit runs the selected Syncthing; `None` when its argv could
@@ -868,7 +887,13 @@ impl VerifiedDaemon {
             let dir = if owner == main_pid {
                 main
             } else {
-                child = File::open(format!("/proc/{owner}")).ok()?;
+                child = File::open(format!("/proc/{owner}"))
+                    .inspect_err(|error| {
+                        if last.is_some() && error.kind() == std::io::ErrorKind::NotFound {
+                            owner_changed();
+                        }
+                    })
+                    .ok()?;
                 &child
             };
             if dir.metadata().ok()?.uid() != lock.uid() {
@@ -998,12 +1023,29 @@ impl DescriptorSearch<'_> {
             OFlags::RDONLY | OFlags::DIRECTORY | OFlags::CLOEXEC,
             Mode::empty(),
         )
+        .inspect_err(|error| {
+            if previous.is_some()
+                && matches!(
+                    *error,
+                    rustix::io::Errno::NOENT | rustix::io::Errno::ACCESS | rustix::io::Errno::PERM
+                )
+            {
+                owner_changed();
+            }
+        })
         .ok()?;
         if let Some(fd) = previous {
             match self.matches(process, &fds, owner, &fd.to_string()) {
                 Ok(true) => return Some(fd),
                 Ok(false) => owner_changed(),
-                Err(error) if error.kind() == std::io::ErrorKind::NotFound => owner_changed(),
+                Err(error)
+                    if matches!(
+                        error.kind(),
+                        std::io::ErrorKind::NotFound | std::io::ErrorKind::PermissionDenied
+                    ) =>
+                {
+                    owner_changed()
+                }
                 Err(_) => (),
             }
             return None;
@@ -1106,17 +1148,21 @@ fn running_environment(
     dir: &File,
     invocation_id: &str,
     unit: &Invocation,
+    mut owner_changed: impl FnMut(),
 ) -> Option<BTreeMap<String, String>> {
     let [(program, argv)] = unit.commands.as_slice() else {
+        owner_changed();
         return None;
     };
     if invocation_id.len() != 32
         || !invocation_id.bytes().all(|b| b.is_ascii_hexdigit())
         || base(program) != "syncthing"
     {
+        owner_changed();
         return None;
     }
     if dir.metadata().ok()?.uid() != rustix::process::getuid().as_raw() {
+        owner_changed();
         return None;
     }
     let binary = super::gocompat::look_path("syncthing")?;
@@ -1130,6 +1176,7 @@ fn running_environment(
             .split(|&b| b == 0)
             .eq(argv.iter().map(String::as_bytes))
     {
+        owner_changed();
         return None;
     }
     let bytes = proc_records(dir, "environ")?;
@@ -1137,7 +1184,8 @@ fn running_environment(
     let mut ids = fields
         .clone()
         .filter_map(|field| field.strip_prefix(b"INVOCATION_ID="));
-    if ids.next()? != invocation_id.as_bytes() || ids.next().is_some() {
+    if ids.next() != Some(invocation_id.as_bytes()) || ids.next().is_some() {
+        owner_changed();
         return None;
     }
     directory_environment(fields)

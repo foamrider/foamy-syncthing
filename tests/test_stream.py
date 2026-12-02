@@ -1126,6 +1126,50 @@ class LifecycleTests(CoreTest):
                 core.request("shutdown", "done")
                 core.finish()
 
+    def test_start_recovers_after_the_advertised_process_exits(self):
+        core = self.core()
+        self.assertEqual(controls(core.ready()["state"]["lifecycle"]), MANAGED)
+        unit = core.systemctl_state()
+        # The captured active reply carries the old PID. The next show sees the completed stop.
+        finish_unit(core.unit_process)
+        core.unit_process = None
+        unit["after_show"] = {"ActiveState": "inactive"}
+        core.systemctl_path.write_text(json.dumps(unit))
+        core.request("refresh", "shutdown")
+        self.assertFalse(core.latest_state()["lifecycle"]["canControl"])
+        core.set_systemctl({"ActiveState": "inactive"})
+        core.syncthing.down = lambda: core.systemctl_state()["ActiveState"] != "active"
+        result = core.action("lifecycle.start", "restart")
+        self.assertTrue(result["ok"], result)
+        self.assertEqual(core.calls().count(["systemctl", "--user", "start", UNIT]), 1)
+
+    def test_stopped_external_daemon_survives_an_unreadable_unit_definition(self):
+        core = self.core(systemctl={"ActiveState": "inactive", "busctl": "fail"})
+        self.assertTrue(core.ready()["state"]["connection"]["online"])
+        core.syncthing.down = lambda: core.systemctl_state()["ActiveState"] == "inactive"
+        core.set_systemctl({"ActiveState": "inactive"})
+        result = core.action("lifecycle.start", "external")
+        self.assertEqual(result.get("error", {}).get("code"), "lifecycle_forbidden", result)
+        self.assertNotIn(["systemctl", "--user", "start", UNIT], core.calls())
+
+    def test_stopped_daemon_confirmation_reports_a_new_authorization_rejection(self):
+        core = self.core(start=False, systemctl={"ActiveState": "inactive"})
+
+        def reject_after_paths(_handler, path):
+            if path == "/rest/system/paths":
+                core.syncthing.overrides[("GET", "/rest/system/status")] = (403, b"denied")
+            return False
+
+        core.syncthing.before_reply = reject_after_paths
+        core.start()
+        state = core.ready()["state"]
+        connection = state["connection"]
+        self.assertEqual(connection.get("phase"), "error", connection)
+        self.assertEqual(connection["error"]["code"], "unauthorized")
+        self.assertFalse(connection["authorized"])
+        self.assertFalse(connection["online"])
+        self.assertFalse(state["lifecycle"]["canControl"])
+
     def test_a_healthy_instance_with_an_inactive_unit_is_external(self):
         # Syncshell issue 45: a Syncthing that answers while the user unit is
         # inactive was started by someone else. No Start button, and it stays
@@ -1199,6 +1243,7 @@ class LifecycleTests(CoreTest):
                 if command == "paths":
                     unit["ActiveState"] = "inactive"
                     core.syncthing.down = lambda c=core: c.systemctl_state()["ActiveState"] == "inactive"
+                    normal_paths = (core.home / "paths").read_bytes()
                     (core.home / "paths").write_text("import time\ntime.sleep(60)\n")
                     slow = unit
                 elif command == "busctl":
@@ -1207,14 +1252,19 @@ class LifecycleTests(CoreTest):
                     slow = dict(unit, after_show={"show_delay": 60})
                 core.systemctl_path.write_text(json.dumps(slow))
                 action = "start" if command == "paths" else "stop"
+                started = time.monotonic()
                 result = core.action("lifecycle." + action, "timeout", timeout=14)
+                self.assertLess(time.monotonic() - started, 8, command)
                 self.assertEqual(result.get("error", {}).get("code"), "lifecycle_timeout", result)
                 self.assertEqual(controls(core.latest_state()["lifecycle"]), MANAGED)
                 self.assertNotIn(["systemctl", "--user", action, UNIT], core.calls())
-                if command != "paths":
-                    core.systemctl_path.write_text(json.dumps(unit))
+                if command == "paths":
+                    (core.home / "paths").write_bytes(normal_paths)
+                else:
                     core.syncthing.down = lambda: True
-                    self.assertTrue(core.action("lifecycle.stop", "offline-retry")["ok"])
+                core.systemctl_path.write_text(json.dumps(unit))
+                result = core.action("lifecycle." + action, "offline-retry")
+                self.assertTrue(result["ok"], result)
                 core.request("shutdown", "done")
                 core.finish()
 
@@ -1264,7 +1314,11 @@ class LifecycleTests(CoreTest):
         self.assertEqual(core.calls().count(stop), 1)
 
     def test_confirmation_change_preserves_only_the_same_owner(self):
-        for change, recover in (({"UnitFileState": "disabled"}, True), ({"MainPID": 0}, False)):
+        for change, recover in (
+            ({"UnitFileState": "disabled"}, True),
+            ({"MainPID": 0}, False),
+            ({"FragmentPath": ""}, False),
+        ):
             with self.subTest(change=change):
                 core = self.core()
                 self.assertEqual(controls(core.ready()["state"]["lifecycle"]), MANAGED)
@@ -1283,7 +1337,7 @@ class LifecycleTests(CoreTest):
                 core.finish()
 
     def test_expired_probe_preserves_only_uncontradicted_evidence(self):
-        for case in ("preflight", "confirmation", "device", "unit", "inode", "unlocked"):
+        for case in ("preflight", "confirmation", "device", "unit", "argv", "inode", "unlocked"):
             with self.subTest(case=case):
                 core = self.core(start=False, flags=[*PLUGIN_FLAGS, "--probe-interval-seconds", "3600"])
                 if case in ("inode", "unlocked"):
@@ -1316,12 +1370,14 @@ class LifecycleTests(CoreTest):
                 if case == "inode":
                     lock.rename(pinned)
                     lock.touch()
-                if case in ("device", "unit"):
-                    slow["busctl"] = "hang"
+                changes = {
+                    "device": {"busctl": "hang"},
+                    "unit": {"busctl": "hang", "InvocationID": "e" * 32},
+                    "argv": {"ExecStart": [*unit["ExecStart"], "--log-level=INFO"]},
+                }
+                slow.update(changes.get(case, {}))
                 if case == "confirmation":
                     slow = dict(unit, after_action=slow)
-                if case == "unit":
-                    slow["InvocationID"] = "e" * 32
                 core.systemctl_path.write_text(json.dumps(slow))
                 result = core.action("lifecycle.stop", "expired", timeout=14)
                 self.assertEqual(result.get("error", {}).get("code"), "lifecycle_timeout", result)
@@ -1341,7 +1397,7 @@ class LifecycleTests(CoreTest):
                     core.syncthing.down = lambda: True
                 result = core.action("lifecycle.stop", "retry")
                 self.assertEqual(result["ok"], case in ("preflight", "confirmation"), result)
-                if case in ("device", "unit", "inode", "unlocked"):
+                if case in ("device", "unit", "argv", "inode", "unlocked"):
                     self.assertNotIn(["systemctl", "--user", "stop", UNIT], core.calls())
                     core.syncthing.overrides.clear()
                     core.syncthing.down = None

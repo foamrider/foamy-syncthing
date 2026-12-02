@@ -208,7 +208,7 @@ impl Session {
         // If a lifecycle action took over during HTTP, skip the remaining local I/O.
         let probe = |observation: &mut systemd::Observation, online, paths| {
             if superseded.is_some_and(|flag| flag.load(Ordering::Acquire)) {
-                Lifecycle::default()
+                (Lifecycle::default(), None)
             } else {
                 self.probe_lifecycle(observation, online, paths, inspection, revoke)
             }
@@ -220,12 +220,11 @@ impl Session {
         let failed = |mut snapshot: Snapshot,
                       observation: &mut systemd::Observation,
                       error: client::Error| {
-            snapshot.connection.phase = "error".into();
-            snapshot.connection.error = Some(public_error(&error));
+            report_connection_error(&mut snapshot.connection, &error);
             if !error.code.is_outage() {
                 distrust(observation);
             }
-            let local = probe(observation, false, None);
+            let (local, _) = probe(observation, false, None);
             // Once health answered, control through an outage requires the previously
             // authenticated owner. A stopped or explicitly configured replacement cannot qualify.
             snapshot.lifecycle = if error.code.is_outage()
@@ -277,7 +276,7 @@ impl Session {
         if observation.conflicts_with_paths(&paths, &self.target) {
             distrust(observation);
         }
-        snapshot.lifecycle = probe(
+        let (lifecycle, error) = probe(
             observation,
             true,
             Some(systemd::AuthenticatedDaemon {
@@ -286,6 +285,11 @@ impl Session {
                 client,
             }),
         );
+        snapshot.lifecycle = lifecycle;
+        if let Some(error) = error {
+            report_connection_error(&mut snapshot.connection, &error);
+            return (snapshot, Some(error));
+        }
         snapshot.counts = normalized_counts(
             &hydrated.devices,
             &hydrated.folders,
@@ -383,8 +387,8 @@ impl Session {
         paths: Option<systemd::AuthenticatedDaemon<'_>>,
         inspection: Option<&Inspection>,
         revoke: &dyn Fn(Revocation),
-    ) -> Lifecycle {
-        let state = systemd::probe(
+    ) -> (Lifecycle, Option<client::Error>) {
+        let (state, error) = systemd::probe(
             &self.binding,
             &self.target,
             online,
@@ -394,9 +398,9 @@ impl Session {
             revoke,
         );
         if !online && observation.external {
-            external_keep_match(state)
+            (external_keep_match(state), error)
         } else {
-            state
+            (state, error)
         }
     }
 
@@ -408,7 +412,7 @@ impl Session {
         if current.revision == 0 {
             return current;
         }
-        let mut state = self.probe_lifecycle(
+        let (mut state, _) = self.probe_lifecycle(
             &mut cache.observation,
             current.state.connection.online,
             None,
@@ -511,6 +515,14 @@ fn validate_operational_config(config: &OperationalConfig) -> Option<ActionResul
         ));
     }
     None
+}
+
+fn report_connection_error(connection: &mut Connection, error: &client::Error) {
+    connection.phase = "error".into();
+    connection.error = Some(public_error(error));
+    if error.code == Code::Unauthorized {
+        connection.authorized = false;
+    }
 }
 
 /// An instance that answered but is not ours to control.
