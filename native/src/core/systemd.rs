@@ -19,6 +19,7 @@
 use std::cell::Cell;
 use std::collections::BTreeMap;
 use std::fs::{self, File};
+use std::io;
 use std::os::unix::fs::MetadataExt;
 use std::path::Path;
 use std::sync::Arc;
@@ -268,6 +269,7 @@ pub enum Revocation {
 pub struct Observation {
     pub definition: Option<Definition>,
     verified: Option<Arc<VerifiedDaemon>>,
+    former_worker: Option<FormerWorker>,
     pub external: bool,
 }
 
@@ -293,20 +295,32 @@ impl Observation {
     // A reported stop or replacement invalidates the old owner even if the
     // next read expires. Only a fresh API response identifies another daemon.
     fn unit_revocation(&self, properties: &BTreeMap<String, String>) -> Option<Revocation> {
-        let inactive = properties
-            .get("ActiveState")
-            .is_some_and(|v| matches!(v.as_str(), "inactive" | "failed"));
         let last = self.verified.as_ref()?;
+        let stopping = properties
+            .get("ActiveState")
+            .is_some_and(|v| matches!(v.as_str(), "deactivating" | "inactive" | "failed"));
+        let unloaded = properties.get("LoadState").is_some_and(|v| v != "loaded")
+            || properties.get("FragmentPath").is_some_and(String::is_empty);
         let replaced = properties
             .get("InvocationID")
-            .is_some_and(|id| !id.is_empty() && *id != last.invocation);
-        (inactive || replaced).then_some(Revocation::UnitChanged)
+            .is_some_and(|id| *id != last.invocation);
+        (stopping || unloaded || replaced).then_some(Revocation::UnitChanged)
     }
 
     pub fn revoke(&mut self, why: Revocation) {
         self.definition = None;
         self.external |= matches!(why, Revocation::External);
-        self.verified = None;
+        if let Some(last) = self.verified.take() {
+            self.former_worker = (last.owner != last.main_pid).then(|| FormerWorker {
+                invocation: last.invocation.clone(),
+                main_pid: last.main_pid,
+                pid: last.owner,
+                started: last.started,
+            });
+        }
+        if matches!(why, Revocation::External) {
+            self.former_worker = None;
+        }
     }
 }
 
@@ -314,6 +328,24 @@ pub struct AuthenticatedDaemon<'a> {
     pub paths: &'a SystemPaths,
     pub device: &'a str,
     pub client: &'a Client,
+}
+
+impl AuthenticatedDaemon<'_> {
+    fn confirm(&self, inspection: &Inspection) -> Result<(), client::Error> {
+        let deadline = inspection.deadline.min(Instant::now() + SHOW_TIMEOUT);
+        let status = self.client.until(deadline).status().inspect_err(|error| {
+            if error.code == client::Code::Timeout {
+                inspection.failed(InspectionFailure::TimedOut);
+            }
+        })?;
+        if status.my_id != self.device {
+            return Err(client::Error::new(
+                client::Code::Identity,
+                "Syncthing device identity changed during service inspection",
+            ));
+        }
+        Ok(())
+    }
 }
 
 /// Observes the unit after the API state is known.
@@ -367,7 +399,7 @@ pub fn probe(
     }
     let stopped =
         matches!(state.active_state.as_str(), "inactive" | "failed") && get("MainPID") == "0";
-    let confirm_unit = |observation: &mut Observation| {
+    let confirm_unit = |observation: &mut Observation, allow_enablement_change: bool| {
         show(&binding.unit, inspection).is_some_and(|after| {
             if after == properties {
                 return true;
@@ -375,6 +407,14 @@ pub fn probe(
             let replaced = ["LoadState", "FragmentPath", "MainPID", "InvocationID"]
                 .iter()
                 .any(|key| after.get(*key) != properties.get(*key));
+            // Enablement affects future logins. It does not change the identity
+            // of the unit observed across an external daemon's reply.
+            if allow_enablement_change
+                && !replaced
+                && after.get("ActiveState") == properties.get("ActiveState")
+            {
+                return true;
+            }
             if let Some(why) = observation
                 .unit_revocation(&after)
                 .or(replaced.then_some(Revocation::UnitChanged))
@@ -388,23 +428,13 @@ pub fn probe(
     // A running endpoint belongs to another daemon only if the unit stayed stopped
     // across its reply. This evidence is independent of the unit's launch arguments.
     if stopped && let Some(api) = &authenticated {
-        let reply = api.client.status().and_then(|status| {
-            if status.my_id == api.device {
-                Ok(())
-            } else {
-                Err(client::Error::new(
-                    client::Code::Identity,
-                    "Syncthing device identity changed during service inspection",
-                ))
-            }
-        });
-        if let Err(error) = reply {
+        if let Err(error) = api.confirm(inspection) {
             if !error.code.is_outage() {
                 invalidate(observation, Revocation::External);
             }
             return (state, Some(error));
         }
-        if !confirm_unit(observation) {
+        if !confirm_unit(observation, true) {
             state.error = "could not inspect authorized user service".into();
             return (state, None);
         }
@@ -412,23 +442,35 @@ pub fn probe(
     }
     if state.available && (state.active || stopped) {
         let mut identity = None;
+        let mut outside = None;
         let mut definition = None;
         let matched = target_matches(
             binding,
             target,
             || {
                 let mut unit = invocation(&binding.unit, inspection)?;
-                let [(program, argv)] = unit.commands.as_slice() else {
-                    return None;
+                // A parsed replacement definition invalidates the prior running owner
+                // even when the confirming show later expires. A failed read cannot.
+                let mut changed_definition = || {
+                    if state.active {
+                        invalidate(observation, Revocation::UnitChanged);
+                    }
+                    None
                 };
-                let installed = super::gocompat::look_path("syncthing")?;
+                let [(program, argv)] = unit.commands.as_slice() else {
+                    return changed_definition();
+                };
                 if unit.indirect_environment
                     || !daemon_mode(argv)
                     || !Path::new(program).is_absolute()
-                    || !fs::metadata(&installed).ok()?.is_file()
+                {
+                    return changed_definition();
+                }
+                let installed = super::gocompat::look_path("syncthing")?;
+                if !fs::metadata(&installed).ok()?.is_file()
                     || fs::canonicalize(program).ok()? != fs::canonicalize(&installed).ok()?
                 {
-                    return None;
+                    return changed_definition();
                 }
                 definition = Some(Definition {
                     fragment: get("FragmentPath").into(),
@@ -446,11 +488,11 @@ pub fn probe(
                         })
                         .ok()?;
                     unit.environment =
-                        running_environment(&main, get("InvocationID"), &unit, || {
+                        running_environment(&main, get("InvocationID"), program, argv, || {
                             invalidate(observation, Revocation::UnitChanged);
                         })?;
                     let changed = Cell::new(false);
-                    identity = VerifiedDaemon::from_paths(
+                    let owner = LockOwner::from_paths(
                         paths,
                         observation.verified.as_deref(),
                         &main,
@@ -462,9 +504,15 @@ pub fn probe(
                             revoke(Revocation::UnitChanged);
                         },
                     );
+                    match owner {
+                        Some(LockOwner::Unit(worker)) => identity = Some(worker),
+                        Some(LockOwner::Outside(candidate)) => outside = Some(candidate),
+                        None => {}
+                    }
                     if changed.get() {
                         observation.revoke(Revocation::UnitChanged);
                     } else if identity.is_none() && observation.has_verified_daemon() {
+                        outside = None;
                         // The previous owner remains a candidate for the next probe.
                         // This probe still needs a fresh descriptor match to grant control.
                         inspection.failed(InspectionFailure::Unavailable);
@@ -503,9 +551,26 @@ pub fn probe(
                 }
             },
         );
+        // The last worker must have exited before the API reply. A foreign
+        // nominee alone could share its inode number on Btrfs. Recheck the
+        // sole nominee and the unit across the reply to exclude a new worker.
+        let confirmed_outside = if let (Some(candidate), Some(api), Some(former)) =
+            (outside, &authenticated, &observation.former_worker)
+            && former.exited(candidate.main_pid, get("InvocationID"), inspection.deadline)
+        {
+            if let Err(error) = api.confirm(inspection) {
+                if !error.code.is_outage() {
+                    invalidate(observation, Revocation::External);
+                }
+                return (state, Some(error));
+            }
+            candidate.still_outside(&api.paths.lock_file, inspection.deadline)
+        } else {
+            false
+        };
         // Even an unreadable process may have exited between show and /proc.
         // An incomplete match cannot establish a persistent external classification.
-        let stable = confirm_unit(observation);
+        let stable = confirm_unit(observation, confirmed_outside);
         if stable && let Some(matched) = matched {
             state.target_match = matched;
             if matched || stopped {
@@ -514,12 +579,18 @@ pub fn probe(
             if state.active && paths.is_some() {
                 observation.external = !matched;
             }
+        } else if stable && confirmed_outside {
+            invalidate(observation, Revocation::External);
+            return (state, None);
         } else {
             inspection.failed(InspectionFailure::Unavailable);
             state.error = "could not inspect authorized user service".into();
         }
         if inspection.failure.get().is_none() && !inspection.timed_out() {
             observation.verified = identity.filter(|_| state.target_match).map(Arc::new);
+            if observation.verified.is_some() {
+                observation.former_worker = None;
+            }
         }
     } else {
         observation.verified = None;
@@ -816,6 +887,7 @@ fn valid_api_path(path: &str) -> bool {
 /// The API reports its data lock. Linux identifies its exclusive flock owner,
 /// either MainPID or the Syncthing worker directly below the stock monitor.
 struct VerifiedDaemon {
+    main_pid: u32,
     device: String,
     invocation: String,
     owner: u32,
@@ -826,10 +898,85 @@ struct VerifiedDaemon {
     file: File,
 }
 
-impl VerifiedDaemon {
+// This identity cannot authorize control. A local-only or expired inspection
+// can revoke ownership before an authenticated reply establishes who replaced it.
+#[derive(Clone)]
+struct FormerWorker {
+    invocation: String,
+    main_pid: u32,
+    pid: u32,
+    started: u64,
+}
+
+impl FormerWorker {
+    fn exited(&self, main_pid: u32, invocation: &str, deadline: Instant) -> bool {
+        if main_pid != self.main_pid || invocation != self.invocation || Instant::now() >= deadline
+        {
+            return false;
+        }
+        match same_user_process(self.pid) {
+            Ok(Some(task)) => task.started != self.started,
+            Ok(None) => true,
+            Err(error) => disappeared(&error),
+        }
+    }
+}
+
+fn same_user_process(pid: u32) -> io::Result<Option<ProcessIdentity>> {
+    let dir = File::open(format!("/proc/{pid}"))?;
+    if dir.metadata()?.uid() != rustix::process::getuid().as_raw() {
+        return Err(io::ErrorKind::PermissionDenied.into());
+    }
+    live_process(&dir)
+}
+
+enum LockOwner {
+    Unit(VerifiedDaemon),
+    Outside(OutsideCandidate),
+}
+
+struct OutsideCandidate {
+    file: File,
+    owner: u32,
+    started: u64,
+    main_pid: u32,
+}
+
+impl OutsideCandidate {
+    fn still_outside(&self, path: &str, deadline: Instant) -> bool {
+        let check = || {
+            let lock = self.file.metadata().ok()?;
+            let owners = flock_candidates(lock.ino())?;
+            if owners.as_slice() != [self.owner] {
+                return None;
+            }
+            let process = same_user_process(self.owner).ok()??;
+            Some(
+                process.parent != self.main_pid
+                    && process.started == self.started
+                    && lock_path_matches(path, &lock, None)?,
+            )
+        };
+        Instant::now() < deadline && check() == Some(true) && Instant::now() < deadline
+    }
+}
+
+// A truncated list still has multiple entries, so it cannot establish a sole nominee.
+fn flock_candidates(inode: u64) -> Option<Vec<u32>> {
+    let locks = read_limited_string(File::open("/proc/locks").ok()?, 512 << 10).ok()?;
+    Some(
+        locks
+            .lines()
+            .filter_map(|line| flock_owner(line, inode))
+            .take(16)
+            .collect(),
+    )
+}
+
+impl LockOwner {
     fn from_paths(
         paths: Option<(&SystemPaths, &str)>,
-        previous: Option<&Self>,
+        previous: Option<&VerifiedDaemon>,
         main: &File,
         main_pid: u32,
         invocation: &str,
@@ -879,60 +1026,76 @@ impl VerifiedDaemon {
             entries_left: 4096,
             info_left: 8,
         };
-        let mut inspect = |owner, last: Option<&Self>| {
+        let mut foreign = None;
+        let mut inspect = |owner, last: Option<&VerifiedDaemon>| {
             if Instant::now() >= deadline {
                 return None;
             }
+            let contradict = || {
+                if last.is_some() {
+                    owner_changed();
+                }
+            };
+            let missing = |error: &io::Error| {
+                if disappeared(error) {
+                    contradict();
+                }
+            };
             let child;
             let dir = if owner == main_pid {
                 main
             } else {
                 child = File::open(format!("/proc/{owner}"))
-                    .inspect_err(|error| {
-                        if last.is_some() && error.kind() == std::io::ErrorKind::NotFound {
-                            owner_changed();
-                        }
-                    })
+                    .inspect_err(missing)
                     .ok()?;
                 &child
             };
-            if dir.metadata().ok()?.uid() != lock.uid() {
-                if last.is_some() {
-                    owner_changed();
-                }
+            if dir.metadata().inspect_err(missing).ok()?.uid() != lock.uid() {
+                contradict();
                 return None;
             }
-            let (parent, started) = process_identity(dir)?;
-            if last.is_some_and(|last| last.started != started)
-                || (owner != main_pid && parent != main_pid)
-            {
-                if last.is_some() {
-                    owner_changed();
+            let identity = || {
+                let live = live_process(dir).inspect_err(missing).ok()?;
+                if live.is_none() {
+                    contradict();
                 }
+                live
+            };
+            let process = identity()?;
+            if owner != main_pid && process.parent != main_pid {
+                foreign = Some((owner, process.started));
+                contradict();
                 return None;
             }
-            if owner != main_pid {
-                let exe = statat(dir, "exe", AtFlags::empty()).ok()?;
-                let monitor = statat(main, "exe", AtFlags::empty()).ok()?;
-                if (exe.st_dev, exe.st_ino) != (monitor.st_dev, monitor.st_ino) {
-                    if last.is_some() {
-                        owner_changed();
+            if last.is_some_and(|last| last.started != process.started) {
+                contradict();
+                return None;
+            }
+            let mut descriptor = || {
+                if owner != main_pid {
+                    let exe = statat(dir, "exe", AtFlags::empty()).ok()?;
+                    let monitor = statat(main, "exe", AtFlags::empty()).ok()?;
+                    if (exe.st_dev, exe.st_ino) != (monitor.st_dev, monitor.st_ino) {
+                        contradict();
+                        return None;
                     }
-                    return None;
                 }
-            }
-            let descriptor = search.find(
-                dir,
-                owner,
-                last.map(|known| known.descriptor),
-                owner_changed,
-            )?;
-            if process_identity(dir)? != (parent, started) {
-                if last.is_some() {
-                    owner_changed();
-                }
+                search.find(
+                    dir,
+                    owner,
+                    last.map(|known| known.descriptor),
+                    owner_changed,
+                )
+            };
+            let descriptor = descriptor();
+            // A pinned task can exit during the exe or fd read. A failed read
+            // alone is inconclusive, even when it used the remaining probe time.
+            if (last.is_some() || descriptor.is_some()) && identity()? != process {
+                contradict();
                 return None;
             }
+            let descriptor = descriptor?;
+            let started = process.started;
             if !lock_path_matches(path, &lock, previous.map(|_| owner_changed))? {
                 return None;
             }
@@ -945,19 +1108,30 @@ impl VerifiedDaemon {
             known
         } else {
             paths?;
-            let locks = read_limited_string(File::open("/proc/locks").ok()?, 512 << 10).ok()?;
-            locks
-                .lines()
-                .filter_map(|line| flock_owner(line, lock.ino()))
-                .take(16)
-                .find_map(|owner| inspect(owner, None))?
+            let owners = flock_candidates(lock.ino())?;
+            if let Some(found) = owners.iter().find_map(|&owner| inspect(owner, None)) {
+                found
+            } else {
+                let (owner, started) = foreign?;
+                // Multiple nominations, including uninspected ones, are ambiguous.
+                // Never look at the descriptors of a process outside the unit.
+                return (owners.as_slice() == [owner] && Instant::now() < deadline).then_some(
+                    Self::Outside(OutsideCandidate {
+                        file,
+                        owner,
+                        started,
+                        main_pid,
+                    }),
+                );
+            }
         };
         if previous.is_some_and(|last| {
             (last.owner, last.started, last.descriptor) != (owner, started, descriptor)
         }) {
             owner_changed();
         }
-        Some(Self {
+        Some(Self::Unit(VerifiedDaemon {
+            main_pid,
             device: device.into(),
             invocation: invocation.into(),
             owner,
@@ -965,7 +1139,7 @@ impl VerifiedDaemon {
             started,
             lock_file: path.clone(),
             file,
-        })
+        }))
     }
 }
 
@@ -984,12 +1158,38 @@ fn lock_path_matches(
     Some(matches)
 }
 
-fn process_identity(dir: &File) -> Option<(u32, u64)> {
-    let stat = openat(dir, "stat", OFlags::RDONLY | OFlags::CLOEXEC, Mode::empty()).ok()?;
-    let stat = read_limited_string(File::from(stat), MAX_SHOW_OUTPUT as u64).ok()?;
-    // comm can contain spaces and ')'. PPid and starttime are fields 4 and 22.
-    let mut fields = stat.rsplit_once(')')?.1.split_ascii_whitespace();
-    Some((fields.nth(1)?.parse().ok()?, fields.nth(17)?.parse().ok()?))
+// A pinned proc directory can outlive the task. ENOENT and ESRCH on its
+// process records prove disappearance; permission and read limits do not.
+fn disappeared(error: &io::Error) -> bool {
+    matches!(
+        rustix::io::Errno::from_io_error(error),
+        Some(rustix::io::Errno::NOENT | rustix::io::Errno::SRCH)
+    )
+}
+
+#[derive(PartialEq)]
+struct ProcessIdentity {
+    parent: u32,
+    started: u64,
+}
+
+fn live_process(dir: &File) -> io::Result<Option<ProcessIdentity>> {
+    let stat = openat(dir, "stat", OFlags::RDONLY | OFlags::CLOEXEC, Mode::empty())?;
+    let stat = read_limited_string(File::from(stat), MAX_SHOW_OUTPUT as u64)?;
+    // comm can contain spaces and ')'. State, PPid and starttime are fields 3, 4 and 22.
+    let invalid = io::ErrorKind::InvalidData;
+    let mut fields = stat
+        .rsplit_once(')')
+        .ok_or(invalid)?
+        .1
+        .split_ascii_whitespace();
+    if matches!(fields.next().ok_or(invalid)?, "Z" | "X") {
+        return Ok(None);
+    }
+    Ok(Some(ProcessIdentity {
+        parent: fields.next().and_then(|s| s.parse().ok()).ok_or(invalid)?,
+        started: fields.nth(17).and_then(|s| s.parse().ok()).ok_or(invalid)?,
+    }))
 }
 
 fn flock_owner(record: &str, inode: u64) -> Option<u32> {
@@ -1025,10 +1225,7 @@ impl DescriptorSearch<'_> {
         )
         .inspect_err(|error| {
             if previous.is_some()
-                && matches!(
-                    *error,
-                    rustix::io::Errno::NOENT | rustix::io::Errno::ACCESS | rustix::io::Errno::PERM
-                )
+                && matches!(*error, rustix::io::Errno::NOENT | rustix::io::Errno::SRCH)
             {
                 owner_changed();
             }
@@ -1038,14 +1235,7 @@ impl DescriptorSearch<'_> {
             match self.matches(process, &fds, owner, &fd.to_string()) {
                 Ok(true) => return Some(fd),
                 Ok(false) => owner_changed(),
-                Err(error)
-                    if matches!(
-                        error.kind(),
-                        std::io::ErrorKind::NotFound | std::io::ErrorKind::PermissionDenied
-                    ) =>
-                {
-                    owner_changed()
-                }
+                Err(error) if disappeared(&error) => owner_changed(),
                 Err(_) => (),
             }
             return None;
@@ -1147,13 +1337,10 @@ fn proc_records(dir: &File, name: &str) -> Option<Vec<u8>> {
 fn running_environment(
     dir: &File,
     invocation_id: &str,
-    unit: &Invocation,
+    program: &str,
+    argv: &[String],
     mut owner_changed: impl FnMut(),
 ) -> Option<BTreeMap<String, String>> {
-    let [(program, argv)] = unit.commands.as_slice() else {
-        owner_changed();
-        return None;
-    };
     if invocation_id.len() != 32
         || !invocation_id.bytes().all(|b| b.is_ascii_hexdigit())
         || base(program) != "syncthing"
@@ -1287,7 +1474,7 @@ mod tests {
             ..SystemPaths::default()
         };
         let probe = |paths, previous| {
-            VerifiedDaemon::from_paths(
+            LockOwner::from_paths(
                 paths,
                 previous,
                 &main,
@@ -1296,6 +1483,10 @@ mod tests {
                 Instant::now() + SHOW_TIMEOUT,
                 &|| {},
             )
+            .and_then(|owner| match owner {
+                LockOwner::Unit(worker) => Some(worker),
+                LockOwner::Outside(_) => None,
+            })
         };
         let api = Some((&paths, "device"));
         // POSIX record locks and shared flocks cannot prove Syncthing ownership.
@@ -1320,7 +1511,7 @@ mod tests {
         // the same descriptor after unlock must invalidate it, even before commit.
         let revoked = std::cell::Cell::new(false);
         let check = |authenticated, deadline| {
-            VerifiedDaemon::from_paths(
+            LockOwner::from_paths(
                 authenticated,
                 Some(&verified),
                 &main,

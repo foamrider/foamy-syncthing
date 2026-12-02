@@ -407,7 +407,10 @@ impl Client {
     /// Verification shares the connection pool and key but has one deadline across all reads.
     pub fn until(&self, deadline: Instant) -> Self {
         Self {
-            deadline: Some(deadline),
+            deadline: Some(
+                self.deadline
+                    .map_or(deadline, |current| current.min(deadline)),
+            ),
             ..self.clone()
         }
     }

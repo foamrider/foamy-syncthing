@@ -4,6 +4,7 @@ the protocol bounds, against a fake Syncthing and a fake systemctl and busctl
 (tests/core_harness.py). Nothing here reaches a real Syncthing or the user
 service."""
 
+import fcntl
 import json
 import sys
 import threading
@@ -15,7 +16,7 @@ from urllib.parse import parse_qs, quote, urlsplit
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 
 import fake_syncthing  # noqa: E402
-from core_harness import Core, PLUGIN_FLAGS, UNIT, finish_unit, fixture_flock, silent_dns_prefix  # noqa: E402
+from core_harness import Core, PLUGIN_FLAGS, UNIT, finish_unit, fixture_worker, silent_dns_prefix  # noqa: E402
 from fake_syncthing import API_KEY, LOCAL_ID, OTHER_ID, PEER_ID  # noqa: E402
 
 SHOW = [
@@ -1143,6 +1144,152 @@ class LifecycleTests(CoreTest):
         self.assertTrue(result["ok"], result)
         self.assertEqual(core.calls().count(["systemctl", "--user", "start", UNIT]), 1)
 
+    def test_stopped_confirmation_after_slow_hydration(self):
+        core = self.core(flags=[*PLUGIN_FLAGS, "--probe-interval-seconds", "3600"])
+        self.assertEqual(controls(core.ready()["state"]["lifecycle"]), MANAGED)
+        unit = dict(core.systemctl_state(), ActiveState="inactive", show_delay=1.8, after_show={"show_delay": 0})
+        core.systemctl_path.write_text(json.dumps(unit))
+        confirmations = []
+
+        def slow_paths(_handler, path):
+            if path == "/rest/system/paths":
+                time.sleep(3.6)
+            if path == "/rest/system/status":
+                confirmations.append(path)
+            return False
+
+        core.syncthing.before_reply = slow_paths
+        result = core.action("lifecycle.start", "slow")
+        self.assertEqual(result.get("error", {}).get("code"), "lifecycle_forbidden", result)
+        self.assertEqual(len(confirmations), 2, "a fresh status must follow the inactive unit observation")
+        self.assertTrue(core.latest_state()["connection"]["online"])
+        core.syncthing.before_reply = None
+        core.syncthing.down = lambda: True
+        self.assertFalse(core.action("lifecycle.start", "offline")["ok"])
+        self.assertNotIn(["systemctl", "--user", "start", UNIT], core.calls())
+
+    def test_stalled_stopped_confirmation_times_out_the_inspection(self):
+        core = self.core(flags=[*PLUGIN_FLAGS, "--probe-interval-seconds", "3600"])
+        self.assertEqual(controls(core.ready()["state"]["lifecycle"]), MANAGED)
+        core.set_systemctl({"ActiveState": "inactive"})
+        after_paths = threading.Event()
+        release = threading.Event()
+        self.addCleanup(release.set)
+
+        def stall(handler, path):
+            if path == "/rest/system/paths":
+                after_paths.set()
+            if path == "/rest/system/status" and after_paths.is_set():
+                handler.send_response(200)
+                handler.send_header("Content-Length", "100")
+                handler.end_headers()
+                release.wait(14)
+                return True
+            return False
+
+        core.syncthing.before_reply = stall
+        result = core.action("lifecycle.start", "stall", timeout=7)
+        self.assertEqual(result.get("error", {}).get("code"), "lifecycle_timeout", result)
+        self.assertNotIn(["systemctl", "--user", "start", UNIT], core.calls())
+        release.set()
+        core.syncthing.before_reply = None
+        core.syncthing.down = lambda: core.systemctl_state()["ActiveState"] == "inactive"
+        self.assertTrue(core.action("lifecycle.start", "restart")["ok"])
+
+    def test_external_lock_owner_after_monitor_worker_exit(self):
+        for reaped, disable_unit in ((False, False), (True, False), (True, True)):
+            with self.subTest(reaped=reaped, disable_unit=disable_unit):
+                core = self.core(flags=[*PLUGIN_FLAGS, "--probe-interval-seconds", "3600"])
+                self.assertEqual(controls(core.ready()["state"]["lifecycle"]), MANAGED)
+                fixture_worker(core.unit_process, b"exit")
+                if reaped:
+                    fixture_worker(core.unit_process, b"reap")
+                    # A probe can notice departure before the new daemon answers.
+                    core.request("refresh", "departed")
+                    self.assertFalse(core.latest_state()["lifecycle"]["canControl"])
+                with (core.home / "syncthing.lock").open("rb") as other:
+                    fcntl.flock(other, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                    if disable_unit:
+                        unit = dict(core.systemctl_state(), after_show={"UnitFileState": "disabled"})
+                        core.systemctl_path.write_text(json.dumps(unit))
+                    core.request("refresh", "other")
+                    self.assertEqual(controls(core.latest_state()["lifecycle"]), EXTERNAL)
+                fixture_worker(core.unit_process, b"restart")
+                unit = core.systemctl_state()
+                core.systemctl_path.write_text(json.dumps(dict(unit, ActiveState="inactive")))
+                core.syncthing.down = lambda c=core: c.systemctl_state()["ActiveState"] == "inactive"
+                result = core.action("lifecycle.start", "offline")
+                self.assertEqual(result.get("error", {}).get("code"), "lifecycle_forbidden", result)
+                self.assertNotIn(["systemctl", "--user", "start", UNIT], core.calls())
+                core.systemctl_path.write_text(json.dumps(unit))
+                core.request("refresh", "replacement")
+                self.assertEqual(controls(core.latest_state()["lifecycle"]), MANAGED)
+                core.request("shutdown", "done")
+                core.finish()
+
+    def test_shutdown_after_the_last_worker_reply_still_allows_start(self):
+        core = self.core(flags=[*PLUGIN_FLAGS, "--probe-interval-seconds", "3600"])
+        self.assertEqual(controls(core.ready()["state"]["lifecycle"]), MANAGED)
+        exited = threading.Event()
+
+        def last_reply(_handler, path):
+            if path == "/rest/system/paths" and not exited.is_set():
+                fixture_worker(core.unit_process, b"exit")
+                exited.set()
+                return False
+            return exited.is_set()
+
+        core.syncthing.before_reply = last_reply
+        core.request("refresh", "last-reply")
+        self.assertTrue(exited.is_set())
+        self.assertFalse(core.latest_state()["lifecycle"]["canControl"])
+        core.set_systemctl({"ActiveState": "inactive"})
+        core.syncthing.before_reply = None
+        core.syncthing.down = lambda: core.systemctl_state()["ActiveState"] == "inactive"
+        self.assertTrue(core.action("lifecycle.start", "restart")["ok"])
+        self.assertEqual(core.calls().count(["systemctl", "--user", "start", UNIT]), 1)
+
+    def test_a_live_worker_can_give_its_last_reply_after_unlock(self):
+        core = self.core(flags=[*PLUGIN_FLAGS, "--probe-interval-seconds", "3600"])
+        self.assertEqual(controls(core.ready()["state"]["lifecycle"]), MANAGED)
+        fixture_worker(core.unit_process, b"unlock")
+        with (core.home / "syncthing.lock").open("rb") as other:
+            fcntl.flock(other, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            # Another holder alone cannot identify which daemon replied. This
+            # former worker is still serving its final authenticated requests.
+            for request in ("released", "last-reply"):
+                core.request("refresh", request)
+                self.assertFalse(core.latest_state()["lifecycle"]["canControl"])
+        core.set_systemctl({"ActiveState": "inactive"})
+        core.syncthing.down = lambda: core.systemctl_state()["ActiveState"] == "inactive"
+        self.assertTrue(core.action("lifecycle.start", "restart")["ok"])
+        self.assertEqual(core.calls().count(["systemctl", "--user", "start", UNIT]), 1)
+
+    def test_expired_inspection_does_not_keep_a_zombie_owner(self):
+        core = self.core(flags=[*PLUGIN_FLAGS, "--probe-interval-seconds", "3600"])
+        self.assertEqual(controls(core.ready()["state"]["lifecycle"]), MANAGED)
+        unit = core.systemctl_state()
+        fixture_worker(core.unit_process, b"exit")
+        core.systemctl_path.write_text(json.dumps(dict(unit, after_show={"show_delay": 60})))
+        result = core.action("lifecycle.stop", "expired")
+        self.assertEqual(result.get("error", {}).get("code"), "lifecycle_timeout", result)
+        self.assertNotIn(["systemctl", "--user", "stop", UNIT], core.calls())
+
+        # A different device reports status, then disconnects before it reports its
+        # lock. The departed worker can no longer identify this as a conflict.
+        core.systemctl_path.write_text(json.dumps(unit))
+        core.syncthing.overrides[("GET", "/rest/system/status")] = (200, {"myID": OTHER_ID})
+        core.syncthing.before_reply = lambda _handler, path: path == "/rest/system/paths"
+        result = core.request("refresh", "disconnect")
+        self.assertEqual(result.get("error", {}).get("code"), "connection", result)
+        core.syncthing.overrides.clear()
+        core.syncthing.before_reply = None
+        core.set_systemctl({"ActiveState": "inactive"})
+        core.syncthing.down = lambda: core.systemctl_state()["ActiveState"] == "inactive"
+        result = core.action("lifecycle.start", "restart")
+        self.assertTrue(result["ok"], result)
+        self.assertEqual(core.calls().count(["systemctl", "--user", "start", UNIT]), 1)
+
     def test_stopped_external_daemon_survives_an_unreadable_unit_definition(self):
         core = self.core(systemctl={"ActiveState": "inactive", "busctl": "fail"})
         self.assertTrue(core.ready()["state"]["connection"]["online"])
@@ -1151,6 +1298,26 @@ class LifecycleTests(CoreTest):
         result = core.action("lifecycle.start", "external")
         self.assertEqual(result.get("error", {}).get("code"), "lifecycle_forbidden", result)
         self.assertNotIn(["systemctl", "--user", "start", UNIT], core.calls())
+
+    def test_external_daemon_confirmation_requires_the_same_stopped_unit(self):
+        for change, can_start in (
+            ({"UnitFileState": "disabled"}, False),
+            ({"FragmentPath": "/other/syncthing.service"}, True),
+            ({"InvocationID": "e" * 32}, True),
+            ({"ActiveState": "active"}, True),
+        ):
+            with self.subTest(change=change):
+                core = self.core(systemctl={"ActiveState": "inactive", "busctl": "fail", "after_show": change})
+                self.assertTrue(core.ready()["state"]["connection"]["online"])
+                core.syncthing.down = lambda: True
+                unit = core.systemctl_state()
+                del unit["busctl"]
+                unit["ActiveState"] = "inactive"
+                core.systemctl_path.write_text(json.dumps(unit))
+                core.request("refresh", "offline")
+                self.assertEqual(core.latest_state()["lifecycle"]["canStart"], can_start)
+                core.request("shutdown", "done")
+                core.finish()
 
     def test_stopped_daemon_confirmation_reports_a_new_authorization_rejection(self):
         core = self.core(start=False, systemctl={"ActiveState": "inactive"})
@@ -1337,7 +1504,7 @@ class LifecycleTests(CoreTest):
                 core.finish()
 
     def test_expired_probe_preserves_only_uncontradicted_evidence(self):
-        for case in ("preflight", "confirmation", "device", "unit", "argv", "inode", "unlocked"):
+        for case in ("preflight", "confirmation", "device", "unit", "argv", "wrapper", "inode", "unlocked"):
             with self.subTest(case=case):
                 core = self.core(start=False, flags=[*PLUGIN_FLAGS, "--probe-interval-seconds", "3600"])
                 if case in ("inode", "unlocked"):
@@ -1366,7 +1533,7 @@ class LifecycleTests(CoreTest):
                 lock = core.home / "syncthing.lock"
                 pinned = core.home / "original.lock"
                 if case == "unlocked":
-                    fixture_flock(core.unit_process, b"unlock")
+                    fixture_worker(core.unit_process, b"unlock")
                 if case == "inode":
                     lock.rename(pinned)
                     lock.touch()
@@ -1374,6 +1541,7 @@ class LifecycleTests(CoreTest):
                     "device": {"busctl": "hang"},
                     "unit": {"busctl": "hang", "InvocationID": "e" * 32},
                     "argv": {"ExecStart": [*unit["ExecStart"], "--log-level=INFO"]},
+                    "wrapper": {"ExecStart": ["/bin/sh", "-c", "exec syncthing serve"]},
                 }
                 slow.update(changes.get(case, {}))
                 if case == "confirmation":
@@ -1390,14 +1558,14 @@ class LifecycleTests(CoreTest):
                 if case == "inode":
                     pinned.replace(lock)
                 if case == "unlocked":
-                    fixture_flock(core.unit_process, b"lock")
+                    fixture_worker(core.unit_process, b"lock")
                 if case in ("inode", "unlocked"):
                     core.syncthing.before_reply = lambda _handler, path: path == "/rest/system/status"
                 else:
                     core.syncthing.down = lambda: True
                 result = core.action("lifecycle.stop", "retry")
                 self.assertEqual(result["ok"], case in ("preflight", "confirmation"), result)
-                if case in ("device", "unit", "argv", "inode", "unlocked"):
+                if case not in ("preflight", "confirmation"):
                     self.assertNotIn(["systemctl", "--user", "stop", UNIT], core.calls())
                     core.syncthing.overrides.clear()
                     core.syncthing.down = None

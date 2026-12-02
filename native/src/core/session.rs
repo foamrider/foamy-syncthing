@@ -282,7 +282,13 @@ impl Session {
             Some(systemd::AuthenticatedDaemon {
                 paths: &paths,
                 device: &status.my_id,
-                client,
+                // An action reserves the second half of its budget for inspection.
+                // Ordinary refreshes keep their shared HTTP deadline and cancellation.
+                client: if inspection.is_some() {
+                    &self.client
+                } else {
+                    client
+                },
             }),
         );
         snapshot.lifecycle = lifecycle;

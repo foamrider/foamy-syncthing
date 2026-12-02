@@ -162,6 +162,40 @@ print("Configuration file:\n\t" + path + "\n")
 """
 
 
+# Only the direct child owns the lock. waitid lets tests observe its exit both
+# before and after the monitor reaps it, while the advertised MainPID stays live.
+SERVE = r"""
+import fcntl, os, sys
+
+def worker():
+    with open(os.environ['FIXTURE_LOCK'], 'w') as lock:
+        fcntl.flock(lock, fcntl.LOCK_EX)
+        os.write(1, b'1')
+        for cmd in sys.stdin.buffer:
+            if cmd == b'exit\n':
+                return 1
+            fcntl.flock(lock, {b'unlock': fcntl.LOCK_UN, b'lock': fcntl.LOCK_EX}[cmd.strip()])
+            os.write(1, b'1')
+    return 0
+
+while True:
+    child = os.fork()
+    if not child:
+        os._exit(worker())
+    if not os.waitid(os.P_PID, child, os.WEXITED | os.WNOWAIT).si_status:
+        os.waitpid(child, 0)
+        break
+    os.write(1, b'1')
+    cmd = sys.stdin.buffer.readline()
+    os.waitpid(child, 0)
+    if cmd == b'reap\n':
+        os.write(1, b'1')
+        cmd = sys.stdin.buffer.readline()
+    if cmd != b'restart\n':
+        break
+"""
+
+
 def fake_unit_process(directory, binary, state, defaults):
     """Give the manager a real, owned PID with its original launch environment."""
     argv = state["ExecStart"]
@@ -175,19 +209,7 @@ def fake_unit_process(directory, binary, state, defaults):
     environment["INVOCATION_ID"] = state["InvocationID"]
     # Stock Syncthing's monitor starts the daemon that owns the exclusive data lock.
     environment["FIXTURE_LOCK"] = str(directory / state.get("fixture_lock", "syncthing.lock"))
-    (directory / "serve").write_text(
-        "import fcntl, os, sys\n"
-        "child = os.fork()\n"
-        "if not child:\n"
-        "    with open(os.environ['FIXTURE_LOCK'], 'w') as lock:\n"
-        "        fcntl.flock(lock, fcntl.LOCK_EX)\n"
-        "        os.write(1, b'1')\n"
-        "        for cmd in sys.stdin.buffer:\n"
-        "            fcntl.flock(lock, {b'unlock': fcntl.LOCK_UN, b'lock': fcntl.LOCK_EX}[cmd.strip()])\n"
-        "            os.write(1, b'1')\n"
-        "else:\n"
-        "    os.waitpid(child, 0)\n"
-    )
+    (directory / "serve").write_text(SERVE)
     process = subprocess.Popen(
         argv, executable=binary, cwd=directory, env=environment, stdin=subprocess.PIPE, stdout=subprocess.PIPE
     )
@@ -198,11 +220,11 @@ def fake_unit_process(directory, binary, state, defaults):
     return process
 
 
-def fixture_flock(process, command):
+def fixture_worker(process, command):
     process.stdin.write(command + b"\n")
     process.stdin.flush()
     if not select.select([process.stdout], [], [], 5)[0] or process.stdout.read(1) != b"1":
-        raise RuntimeError("fixture daemon did not update its lock")
+        raise RuntimeError("fixture daemon did not acknowledge the command")
 
 
 def finish_unit(process):
