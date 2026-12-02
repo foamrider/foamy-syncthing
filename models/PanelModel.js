@@ -21,10 +21,17 @@ function folderPickReply(exitCode, stdout) {
 
 function resolveFolderPath(value, homePath) {
   var path = String(value || "")
-  if (path === "~") return homePath
-  if (path.indexOf("~/") === 0) return homePath + path.slice(1)
-  if (path.charAt(0) === "/" || !homePath) return path
-  return homePath + "/" + path
+  if (!path) return ""
+  var home = String(homePath || "")
+  var validHome = home.charAt(0) === "/"
+  if (path.charAt(0) === "~") {
+    if (!validHome) return ""
+    var base = home === "/" ? "" : home.replace(/\/+$/, "")
+    if (path === "~") return base || "/"
+    if (path.indexOf("~/") === 0) return base + path.slice(1)
+  }
+  if (path.charAt(0) === "/" || !validHome) return path
+  return (home === "/" ? "" : home.replace(/\/+$/, "")) + "/" + path
 }
 
 function pathLabel(path) {
@@ -60,7 +67,8 @@ function buildFolderRows(syncthing, homePath) {
         sharedDeviceCount++
       }
     }
-    var pathName = folder.path ? pathLabel(resolveFolderPath(folder.path, homePath)) : ""
+    var resolvedPath = folder.path ? resolveFolderPath(folder.path, homePath) : ""
+    var pathName = resolvedPath ? pathLabel(resolvedPath) : (folder.path ? pathLabel(folder.path) : "")
     rows.push({
       id: id,
       // Syncthing's own label first, as in its Web UI; two "Docs" folders in
@@ -274,14 +282,20 @@ function compactFolderState(folder, online, stopped, hasActivity) {
   return "Up to date"
 }
 
+// Overview error line: excludes AddFolderForm-only folderPreparationError.
+function overviewError(service) {
+  if (!service) return ""
+  return String(service.folderMutationError || service.controlError || service.packageError || service.conflictScanError || service.lastError || "")
+}
+
 function compactSummary(service, rows, translate, translatePlural) {
   var tr = translate || function(key, values) { return key.replace(/\{(\w+)\}/g, function(m, k) { return values && values[k] !== undefined ? values[k] : m }) }
   var tn = translatePlural || function(key, count, values) { return tr(key, values || {count: count}) }
-  var result = { title: "Syncthing unavailable", detail: "Waiting for the local service", progress: -1 }
+  var result = { title: "Syncthing unavailable", detail: tr("Waiting for the local service"), progress: -1 }
   if (!service) return result
   if (service.serviceAvailable && !service.serviceActive) {
     result.title = "Syncing stopped"
-    result.detail = "Start syncing to reconnect"
+    result.detail = tr("Start syncing to reconnect")
     return result
   }
   if (!service.online) {
@@ -299,13 +313,13 @@ function compactSummary(service, rows, translate, translatePlural) {
     var conflicted = stateCount(rows, "conflict")
     result.title = outOfSync ? "Out of sync" : "Needs attention"
     result.detail = service.hasConflicts ? (conflicted > 0
-        ? tn("Sync conflicts in {count} folders", conflicted, {count: conflicted}) : "Sync conflicts detected")
-      : outOfSync ? "Check the affected folders in the Web UI" : "Check the folder errors below"
+        ? tn("Sync conflicts in {count} folders", conflicted, {count: conflicted}) : tr("Sync conflicts detected"))
+      : outOfSync ? tr("Check the affected folders in the Web UI") : tr("Check the folder errors below")
     return result
   }
   if (!rows.length) {
     result.title = "No shared folders"
-    result.detail = "Add a folder in settings"
+    result.detail = tr("Add a folder in settings")
     return result
   }
   var active = rows.filter(function(row) { return !row.paused && row.syncing })
@@ -323,12 +337,12 @@ function compactSummary(service, rows, translate, translatePlural) {
   }
   if (stateCount(rows, "scanning") > 0) {
     result.title = "Scanning folders"
-    result.detail = "Checking local changes"
+    result.detail = tr("Checking local changes")
     return result
   }
   if (service.syncActivityDetail) {
     result.title = "Syncing files"
-    result.detail = service.syncActivityDetail
+    result.detail = String(service.syncActivityDetail)
     return result
   }
   var paused = stateCount(rows, "paused")
@@ -340,7 +354,7 @@ function compactSummary(service, rows, translate, translatePlural) {
   }
   if (rows.some(function(row) { return row.state !== "idle" })) {
     result.title = "Checking folders"
-    result.detail = "Waiting for folder status"
+    result.detail = tr("Waiting for folder status")
     return result
   }
   // The Folders tab carries the folder count.

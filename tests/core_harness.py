@@ -1,6 +1,7 @@
 """Runs the native core (`stream`) as a process for the black-box tests, with
 a temporary HOME, a fake Syncthing (tests/fake_syncthing.py), and fake
-`systemctl` and `syncthing` executables on a PATH that holds nothing else.
+`systemctl`, `busctl` and `syncthing` executables on a PATH that holds
+nothing else.
 
 FOAMY_HELPER: JSON argv prefix of the helper binary; the core runs as
 `<prefix> stream <flags>`. The default is this machine's bundled helper,
@@ -12,11 +13,13 @@ import os
 import unittest
 import platform
 import queue
+import select
 import shutil
 import subprocess
 import tempfile
 import threading
 import time
+import uuid
 from pathlib import Path
 
 import fake_syncthing
@@ -44,7 +47,7 @@ def helper_prefix():
 
 
 SYSTEMCTL = r"""#!/usr/bin/python3 -I
-import json, os, sys
+import json, os, sys, time
 args = sys.argv[1:]
 with open(os.environ["FAKE_CALLS"], "a") as log:
     log.write(json.dumps(["systemctl"] + args) + "\n")
@@ -54,26 +57,187 @@ with open(path) as source:
 if state.get("fail"):
     sys.exit(1)
 if args[:2] == ["--user", "show"]:
-    for key in ("LoadState", "ActiveState", "UnitFileState", "FragmentPath", "ExecStart", "Environment"):
-        print(key + "=" + state.get(key, ""))
+    if "after_show" in state:
+        following = dict(state)
+        following.update(following.pop("after_show"))
+        with open(path + ".new", "w") as output:
+            json.dump(following, output)
+        os.replace(path + ".new", path)
+    if "show_delay" in state:
+        time.sleep(state["show_delay"])
+    # As systemd 262 prints them: only the properties asked for, ExecStart's
+    # argv joined by spaces without the unit file's quotes (so the text can't
+    # say where an argument with a space ends), and an Environment entry with
+    # a space in double quotes.
+    for arg in args[2:]:
+        if not arg.startswith("--property="):
+            continue
+        key = arg[len("--property="):]
+        value = str(state.get(key, "")) if key == "MainPID" else state.get(key, "")
+        if key == "MainPID" and state["ActiveState"] in ("inactive", "failed"):
+            value = "0"
+        if key == "ExecStart" and value:
+            value = (
+                "{ path=" + value[0] + " ; argv[]=" + " ".join(value) + " ; ignore_errors=no ; "
+                "start_time=[n/a] ; stop_time=[n/a] ; pid=0 ; code=(null) ; status=0/0 }"
+            )
+        elif key in ("ExecStart", "Environment"):
+            value = " ".join('"' + entry + '"' if " " in entry else entry for entry in value)
+        print(key + "=" + value)
 elif len(args) == 3 and args[0] == "--user" and args[1] in ("start", "stop"):
     if state.get("fail_action"):
         print("Failed to " + args[1] + " unit: private-Canary-847", file=sys.stderr)
         sys.exit(1)
     state["ActiveState"] = "active" if args[1] == "start" else "inactive"
-    with open(path, "w") as output:
+    state.update(state.get("after_action", {}))
+    with open(path + ".new", "w") as output:
         json.dump(state, output)
+    os.replace(path + ".new", path)
 else:
     sys.exit(2)
 """
 
-SYNCTHING = r"""#!/usr/bin/python3 -I
-import json, os, sys
+# The unit's ExecStart and Environment as systemd's bus holds them, every
+# argument whole, in busctl's `--json=short` form. Only the exact read of the
+# harness's unit is answered. "busctl": "fail" or "hang" in the unit state
+# makes it fail or never answer.
+BUSCTL = r"""#!/usr/bin/python3 -I
+import json, os, shutil, sys, time
+args = sys.argv[1:]
 with open(os.environ["FAKE_CALLS"], "a") as log:
-    log.write(json.dumps(["syncthing"] + sys.argv[1:]) + "\n")
-if sys.argv[1:] == ["paths"]:
-    print("Configuration file:\n\t" + os.environ.get("FAKE_SYNCTHING_CONFIG", "") + "\n")
+    log.write(json.dumps(["busctl"] + args) + "\n")
+with open(os.environ["FAKE_SYSTEMCTL_STATE"]) as source:
+    state = json.load(source)
+if state.get("busctl") == "hang":
+    time.sleep(60)
+elif "bus_delay" in state:
+    time.sleep(state["bus_delay"])
+read = ["--user", "--json=short", "get-property", "org.freedesktop.systemd1",
+        "/org/freedesktop/systemd1/unit/syncthing_2eservice", "org.freedesktop.systemd1.Service",
+        "ExecStart", "Environment", "EnvironmentFiles", "UnsetEnvironment"]
+manager = read[:4] + ["/org/freedesktop/systemd1", "org.freedesktop.systemd1.Manager", "Environment"]
+if args == manager:
+    defaults = [k + "=" + os.environ[k] for k in ("HOME", "XDG_CONFIG_HOME", "XDG_STATE_HOME") if k in os.environ]
+    print(json.dumps({"type": "as", "data": state.get("ManagerEnvironment", defaults)}))
+    sys.exit(0)
+if args != read or state.get("busctl") == "fail":
+    print("Failed to get property ExecStart: private-Canary-847", file=sys.stderr)
+    sys.exit(1)
+if state.pop("replace_during_bus_read", False):
+    state["InvocationID"] = "f" * 32
+    with open(os.environ["FAKE_SYSTEMCTL_STATE"], "w") as output:
+        json.dump(state, output)
+argv = state.get("ExecStart", [])
+commands = []
+if argv:
+    program = shutil.which("syncthing") if argv[0] == "/usr/bin/syncthing" else argv[0]
+    commands.append([program, argv, False, 0, 0, 0, 0, 0, 0, 0])
+print(json.dumps({"type": "a(sasbttttuii)", "data": commands}, separators=(",", ":")))
+print(json.dumps({"type": "as", "data": state.get("Environment", [])}, separators=(",", ":")))
+print(json.dumps({"type": "a(sb)", "data": state.get("EnvironmentFiles", [])}))
+print(json.dumps({"type": "as", "data": state.get("UnsetEnvironment", [])}))
 """
+
+# The Python executable stands in for a native syncthing. Its two subcommands
+# are scripts in the fixture cwd, so /proc exposes the real executable and argv.
+PATHS = r"""
+import json, os
+if "UNRELATED" in os.environ:
+    raise SystemExit(1)
+if "FAKE_CALLS" in os.environ:
+    with open(os.environ["FAKE_CALLS"], "a") as log:
+        log.write(json.dumps(["syncthing", "paths"]) + "\n")
+if "FAKE_SYNCTHING_CONFIG" in os.environ:
+    path = os.environ["FAKE_SYNCTHING_CONFIG"]
+else:
+    if bool(os.environ.get("STCONFDIR")) != bool(os.environ.get("STDATADIR")):
+        raise SystemExit(1)
+    home = os.environ.get("STCONFDIR") or os.environ.get("STHOMEDIR")
+    if not home:
+        state = os.environ.get("XDG_STATE_HOME") or os.path.join(os.environ["HOME"], ".local/state")
+        legacy = os.path.join(os.environ.get("XDG_CONFIG_HOME", os.path.join(os.environ["HOME"], ".config")), "syncthing")
+        home = legacy if os.path.isfile(os.path.join(legacy, "config.xml")) else os.path.join(state, "syncthing")
+    path = os.path.join(home, "config.xml")
+print("Configuration file:\n\t" + path + "\n")
+"""
+
+
+# In monitor mode only the direct child owns the lock. waitid lets tests observe its exit both
+# before and after the monitor reaps it, while the advertised MainPID stays live.
+SERVE = r"""
+import fcntl, os, sys, threading
+
+def worker():
+    with open(os.environ['FIXTURE_LOCK'], 'w') as lock:
+        fcntl.flock(lock, fcntl.LOCK_EX)
+        os.write(1, b'1')
+        for cmd in sys.stdin.buffer:
+            if cmd == b'exit\n':
+                return 1
+            fcntl.flock(lock, {b'unlock': fcntl.LOCK_UN, b'lock': fcntl.LOCK_EX}[cmd.strip()])
+            os.write(1, b'1')
+    return 0
+
+def monitor():
+    while True:
+        child = os.posix_spawn('/usr/bin/python3', ['/usr/bin/python3', 'serve', 'fixture-worker'], os.environ)
+        if not os.waitid(os.P_PID, child, os.WEXITED | os.WNOWAIT).si_status:
+            os.waitpid(child, 0)
+            return
+        os.write(1, b'1')
+        cmd = sys.stdin.buffer.readline()
+        os.waitpid(child, 0)
+        if cmd == b'reap\n':
+            os.write(1, b'1')
+            cmd = sys.stdin.buffer.readline()
+        if cmd != b'restart\n':
+            return
+
+if sys.argv[1:] == ['fixture-worker'] or '--no-restart' in sys.argv or os.environ.get('STNORESTART') == '1':
+    sys.exit(worker())
+# Linux lists a child under the thread that spawned it, which need not be MainPID.
+thread = threading.Thread(target=monitor)
+thread.start()
+thread.join()
+"""
+
+
+def fake_unit_process(directory, binary, state, defaults):
+    """Give the manager a real, owned PID with its original launch environment."""
+    argv = state["ExecStart"]
+    state.update(MainPID=0, InvocationID=uuid.uuid4().hex)
+    if argv[:2] != ["/usr/bin/syncthing", "serve"]:
+        return None
+    environment = dict(defaults)
+    if "ManagerEnvironment" in state:
+        environment = dict(field.split("=", 1) for field in state["ManagerEnvironment"])
+    environment.update(field.split("=", 1) for field in state.get("Environment", []))
+    environment["INVOCATION_ID"] = state["InvocationID"]
+    # Stock Syncthing's monitor starts the daemon that owns the exclusive data lock.
+    environment["FIXTURE_LOCK"] = str(directory / state.get("fixture_lock", "syncthing.lock"))
+    (directory / "serve").write_text(SERVE)
+    process = subprocess.Popen(
+        argv, executable=binary, cwd=directory, env=environment, stdin=subprocess.PIPE, stdout=subprocess.PIPE
+    )
+    if not select.select([process.stdout], [], [], 5)[0] or process.stdout.read(1) != b"1":
+        finish_unit(process)
+        raise RuntimeError("fixture daemon did not acquire its lock")
+    state["MainPID"] = process.pid
+    return process
+
+
+def fixture_worker(process, command):
+    process.stdin.write(command + b"\n")
+    process.stdin.flush()
+    if not select.select([process.stdout], [], [], 5)[0] or process.stdout.read(1) != b"1":
+        raise RuntimeError("fixture daemon did not acknowledge the command")
+
+
+def finish_unit(process):
+    if process:
+        process.stdin.close()
+        process.wait(timeout=5)
+        process.stdout.close()
 
 
 # Runs argv[3:] in the user, mount and network namespace `unshare -rmn` made
@@ -123,15 +287,6 @@ def silent_dns_prefix(directory):
     return prefix if probe.returncode == 0 else None
 
 
-def proc_argv(pid):
-    """/proc/<pid>/cmdline as a list, without a binfmt emulator's prefix
-    (qemu-aarch64-static <binary> <argv...>)."""
-    argv = Path(f"/proc/{pid}/cmdline").read_bytes().split(b"\0")[:-1]
-    if argv and os.path.basename(argv[0]).startswith(b"qemu-"):
-        argv = argv[2:]
-    return argv
-
-
 class Core:
     """One core process against one fake Syncthing."""
 
@@ -143,7 +298,6 @@ class Core:
         config=True,
         systemctl=None,
         start=True,
-        gui_address=None,
         unix_socket=None,
     ):
         self.temp = tempfile.TemporaryDirectory(prefix="foamy-syncthing-core-")
@@ -153,9 +307,12 @@ class Core:
         self.calls_path = self.home / "calls.jsonl"
         self.calls_path.touch()
         self.systemctl_path = self.home / "systemctl.json"
-        for name, source in (("systemctl", SYSTEMCTL), ("syncthing", SYNCTHING)):
+        for name, source in (("systemctl", SYSTEMCTL), ("busctl", BUSCTL)):
             (self.bin / name).write_text(source)
             (self.bin / name).chmod(0o755)
+        (self.bin / "syncthing").symlink_to("/usr/bin/python3")
+        (self.home / "paths").write_text(PATHS)
+        self.unit_process = None
         self.config_dir = self.home / "state" / "syncthing"
         self.config_dir.mkdir(parents=True)
         self.config_path = self.config_dir / "config.xml"
@@ -168,10 +325,9 @@ class Core:
         self.syncthing = fake_syncthing.FakeSyncthing(
             self.home, tls=certificate, unix=str(self.home / unix_socket) if unix_socket else None
         )
-        self.syncthing.state["paths"]["config"] = str(self.config_path)
+        self.syncthing.state["paths"].update(config=str(self.config_path), lockFile=str(self.home / "syncthing.lock"))
         if config:
-            self.write_config(tls=tls, api_key=api_key, address=gui_address or self.syncthing.address)
-        self.set_systemctl(systemctl or {})
+            self.write_config(tls=tls, api_key=api_key, address=self.syncthing.address)
         self.env = {
             "HOME": str(self.home),
             "XDG_CONFIG_HOME": str(self.home / "config"),
@@ -181,6 +337,7 @@ class Core:
             "FAKE_SYSTEMCTL_STATE": str(self.systemctl_path),
             "LANG": "C.UTF-8",
         }
+        self.set_systemctl(systemctl or {})
         self.flags = PLUGIN_FLAGS if flags is None else flags
         # An argv prefix the core runs under (silent_dns_prefix).
         self.wrapper = []
@@ -202,17 +359,24 @@ class Core:
         )
 
     def set_systemctl(self, overrides):
+        """The fake unit's state, which `systemctl` and `busctl` show: these
+        defaults with `overrides`. ExecStart is the one command's argv and
+        Environment the entries, each a list of strings."""
         state = {
             "LoadState": "loaded",
             "ActiveState": "active",
             "UnitFileState": "enabled",
             "FragmentPath": "/usr/lib/systemd/user/syncthing.service",
-            "ExecStart": "{ path=/usr/bin/syncthing ; argv[]=/usr/bin/syncthing serve --no-browser --no-restart ; "
-            "ignore_errors=no ; start_time=[n/a] ; stop_time=[n/a] ; pid=0 ; code=(null) ; status=0/0 }",
-            "Environment": "STNORESTART=1",
+            "ExecStart": ["/usr/bin/syncthing", "serve", "--no-browser"],
+            "Environment": [],
         }
         state.update(overrides)
-        self.systemctl_path.write_text(json.dumps(state))
+        finish_unit(self.unit_process)
+        defaults = {key: self.env[key] for key in ("HOME", "XDG_CONFIG_HOME", "XDG_STATE_HOME")}
+        self.unit_process = fake_unit_process(self.home, self.bin / "syncthing", state, defaults)
+        tmp = self.systemctl_path.with_suffix(".tmp")
+        tmp.write_text(json.dumps(state))
+        tmp.replace(self.systemctl_path)
 
     def systemctl_state(self):
         return json.loads(self.systemctl_path.read_text())
@@ -331,5 +495,6 @@ class Core:
                 stream.close()
             except Exception:
                 pass
+        finish_unit(self.unit_process)
         self.syncthing.close()
         self.temp.cleanup()

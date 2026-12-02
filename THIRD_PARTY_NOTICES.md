@@ -12,9 +12,9 @@ How the lists are made:
 
 ## `foamy-syncthing-helper`
 
-- `bin/aarch64/foamy-syncthing-helper`: sha256 `1959219e3b6c349d3149f1f7efb485dc70ee984947428b97d7e8ab7f0b80b4b3`
-- `bin/x86_64/foamy-syncthing-helper`: sha256 `aa5d777b0b98a2b7e5fa6ffedddc3a1b1e8968a1f75769650e0650a6ffa64f8a`
-- `native/native.pin`: source `f49e693b867e7b5224d91a00dee64cf69f49ad03b2d7269487d0ea8e687687f7`, toolchain 1.99.1
+- `bin/aarch64/foamy-syncthing-helper`: sha256 `25607e36258d4fff040e3220b6e257d62a13b1feb07c910e2ed062267afa0e47`
+- `bin/x86_64/foamy-syncthing-helper`: sha256 `174f9f6d306b81988415553eba6241972f52dde81124f0f217f8d9c1adb320d1`
+- `native/native.pin`: source `c467c7982f2c3f162a4525104f305fb976da7abcc23b5802c48dbc6df3540fc0`, toolchain 1.99.1
 
 ### Crates linked into `foamy-syncthing-helper`
 
@@ -49,7 +49,7 @@ First-party crates (not third-party code, listed for completeness):
 
 | Crate | Version | Source | License | Arches | Notices |
 |---|---|---|---|---|---|
-| foamy-helper | 0.1.2 | `kit/rust/foamy-helper/` (foamy-kit, vendored) | MIT | both | [N5](#n5) |
+| foamy-helper | 0.1.3 | `kit/rust/foamy-helper/` (foamy-kit, vendored) | MIT | both | [N5](#n5) |
 | foamy-syncthing-helper | 0.1.0 | `native/` (this plugin) | MIT | both | `LICENSE` |
 
 ### Toolchain code linked into `foamy-syncthing-helper`
@@ -358,7 +358,7 @@ DEALINGS IN THE SOFTWARE.
 
 ### N5
 
-Shipped by: foamy-helper 0.1.2 (foamy-kit's LICENSE).
+Shipped by: foamy-helper 0.1.3 (foamy-kit's LICENSE).
 
 ```text
 MIT License

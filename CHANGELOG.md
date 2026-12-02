@@ -1,5 +1,137 @@
 # Changelog
 
+## Unreleased
+
+- Show where the keys are: after an arrow key the tab, row or header
+  button with the cursor (Settings too, with foamy-kit 0.16), and the
+  unlink confirmation's button the keys select, draws a 1 px accent
+  border (foamy-kit's keys' cursor). The pointer's cursor keeps its plain
+  look, and a pointer move inside the element takes the cursor back.
+- Draw the popup's error lines (a failed folder action, a Syncthing error,
+  a refused folder chooser, a paste or preparation error), a failed
+  folder's detail and the "Needs attention" / "Out of sync" title in the
+  theme's red made readable, as the kit's own error lines are, and measure
+  that title and the "Up to date" check mark on the hero band they are
+  drawn on. In a theme with a dim red (Nord) they drew the raw red under
+  4.5:1 and beside the kit's lighter one. The kit's dark preview theme
+  renders the same, pixel for pixel. A dark theme whose red sits near
+  4.5:1 on the band draws the title a little lighter (Tokyo Night: #f7768e
+  to #ff7e96); a light theme draws the title and the check mark a little
+  darker.
+- Show the Folders and Devices tabs as the kit's tab row under the summary:
+  tabs as wide as their label, the open one with its label in bold and its
+  icon, count and underline in the accent, on a hairline across the popup.
+  The row is one keyboard stop: ←/→ move between the tabs, Enter opens one
+  and Down goes on to the rows. Before, each tab was a stop of its own and
+  ←/→ switched the tab at once.
+- Offer start and stop for a Syncthing whose home directory has a space, and
+  only through its own `syncthing.service`: the core now reads the unit's
+  command line and environment from systemd's bus, with every argument
+  whole. Such a home got no start/stop button before, and a unit for a
+  longer directory (`/srv/Sync -archive` for a selected `/srv/Sync`) got the
+  button for another Syncthing. A unit that starts Syncthing through a
+  shell, `env` or a script, or with a `$` variable in its command line,
+  gets no button: its command line doesn't say safely which Syncthing it
+  runs.
+- Keep the status, the service probe and the activity rotation moving while
+  files change: the `LocalIndexUpdated` events of one poll now wait up to
+  150 ms in all for deletions to land, not 150 ms per file (up to 2.4 s per
+  event), and a file lookup that gets no answer from Syncthing ends the
+  lookups of its batch instead of each of up to 48 more waiting for its own
+  15 s deadline.
+- Show the newest file activity during a large sync: past 12 records the
+  oldest one goes, not the one whose key sorts first, which could be the file
+  that had just started.
+- Refuse a chunked Syncthing reply whose chunk size line is not hex digits
+  ending in CRLF (a blank or a sign before the digits, a bare LF), whose
+  chunk data does not end in CRLF, whose chunk size lines carry more than
+  16 KiB beyond what their data justifies, or whose trailers pass 8 KiB, as a
+  connection failure.
+- Start the native core once when the popup opens or the bar is
+  right-clicked after the core stopped on a protocol error. It was started
+  twice, and the first core was stopped right after it came up.
+- Show a failed folder chooser's message on the Add folder page, where the
+  chooser opens, instead of only on the Settings page behind it. A new
+  attempt, or leaving the page, clears the message.
+- Clear "Another folder operation is already running" when the running folder
+  operation succeeds, so the success notice no longer shows next to it.
+- Show the panel-limits warning when the core leaves out folder errors over
+  its limit, as it already did for the other cut lists.
+- Stop the installation check after 10 seconds, with the programs it
+  started, and report it as failed until a check succeeds. A check that hung
+  kept every later check from running, and the next check erased a failed
+  check's message before the popup showed it.
+- Put the caret after the path the folder chooser fills in on the Add folder
+  page, so typing extends the path and a long path shows its end. The caret
+  was at the start: a typed key went in front of the path.
+- Clear a refused folder change's "Syncthing must be online …" message when
+  Syncthing is back. It stayed until the next folder operation or a
+  right-click.
+- Show a failed installation check only while Syncthing is offline. When
+  the last check before Syncthing came online had failed, its message stayed
+  in the popup, in red, while Syncthing was up to date.
+- Close the Add folder page when the add succeeds, also when a recheck that
+  started just before it (a right-click on the bar while the page is open)
+  failed. The page stayed open with the recheck's message, as if the add had
+  failed.
+- End a hung installation check, with the programs it started, when the
+  plugin's service goes during it (a shell reload, the plugin turned off).
+  Only its `timeout` was stopped, so the check ran on without a deadline.
+- Sync foamy-kit 0.13.1: a click beside an Add folder field ends its edit,
+  long tooltips wrap and are cut with "…", and a row opened at the end of
+  the list scrolls fully into view.
+
+## Foamy Syncthing 1.4.0
+
+- Show this computer's Syncthing version at the end of the popup header
+  ("1 / 2 devices online · v2.0.10") and a connected device's version on its
+  row ("3 shared folders · v2.0.9"). The core reads the version once per
+  connection and per Syncthing restart and keeps it only when it is at most
+  40 printable ASCII characters; a failed read leaves it out instead of
+  failing the whole refresh.
+- Count only the other devices in the header, as the Devices tab does. It
+  counted this computer too.
+- Leave out header lines that the tabs and rows already show: the folder
+  count under "Up to date", the count of paused folders, "Waiting for the
+  local service", and a header line that repeated the title while Syncthing
+  was unreachable.
+- "Installation needs cleanup" names the file in the way: a leftover
+  `~/.local/bin/syncthing` or user `syncthing.service`.
+- Mark conflicts in folders that Syncthing keeps as `~/…`: the conflict scan
+  now expands the path first, as the folder rows do.
+- Allow one install at a time with a lock in `$XDG_RUNTIME_DIR`, which ends
+  with its process, instead of a pid file that another run could delete.
+  Without `XDG_RUNTIME_DIR` the install script fails with a message instead
+  of using `/tmp`.
+- Remove the `serviceState` setting ("Intended Syncthing autostart state"),
+  which did nothing. A saved value is ignored.
+- Read the core's `--credential-file`, which the panel does not use,
+  through one descriptor: a file swapped in after the check is never read,
+  and a file over 4 KiB is refused without reading all of it.
+- Sync foamy-kit 0.9.0. `THIRD_PARTY_NOTICES.md` also lists the crates of
+  the Rust standard library that the helper links.
+
+## Foamy Syncthing 1.3.2
+
+- A setting saved through `omarchy bar set`, when the in-place save is not
+  available, always ends: a save that can't start or runs past 20 seconds is
+  stopped with the programs it started and reported, and later saves no
+  longer wait for it forever.
+- Ship `THIRD_PARTY_NOTICES.md`: every crate linked into the helper, per
+  architecture, with its license and notice texts, and the Rust standard
+  library's, musl's and LLVM's.
+- Sync foamy-kit 0.8.0.
+
+## Foamy Syncthing 1.3.1
+
+- GitHub rebuilds both helper binaries for every push, compares them byte
+  for byte with `bin/` and attests them, so `gh attestation verify` checks
+  the committed files. The README says how to verify them yourself, and how
+  to build and run your own.
+- Rebuild the helper on foamy-helper 0.1.1: a child process that it killed
+  after an error is now reaped.
+- Sync foamy-kit 0.7.0.
+
 ## Foamy Syncthing 1.3.0
 
 - **Choose an existing directory** asks the desktop's folder chooser through

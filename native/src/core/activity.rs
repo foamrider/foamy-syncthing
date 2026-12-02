@@ -9,7 +9,7 @@ use std::time::{Duration, Instant};
 use serde::Deserialize;
 use serde_json::Value;
 
-use super::client::{Event, FileEntry, FileInfo};
+use super::client::{Code, Event, FileEntry, RequestBudget};
 use super::gocompat::base;
 use super::session::Session;
 use super::types::{
@@ -20,12 +20,20 @@ const ACTIVITY_HOLD: Duration = Duration::from_secs(10);
 pub const ACTIVITY_CYCLE: Duration = Duration::from_millis(2500);
 const MAX_ACTIVITY: usize = 12;
 const MAX_LOCAL_INDEX_FILES: usize = 16;
+// Keep most of the ten-second display window even when the API stalls.
+const BATCH_TIMEOUT: Duration = Duration::from_secs(2);
+const MAX_BATCH_LOOKUPS: usize = 48;
+// Reserve enough rescans for a full local-index event, even after a busy
+// batch has spent every lookup. Both phases end at the same deadline.
+const MAX_BATCH_RESCANS: usize = MAX_LOCAL_INDEX_FILES;
 
 #[derive(Clone, Debug)]
 struct Record {
     activity: Activity,
     device_id: String,
     expires: Instant,
+    /// When the record was last stored, in store order.
+    stored: u64,
 }
 
 #[derive(Default)]
@@ -33,6 +41,7 @@ pub struct Activities {
     /// `folder\0path\0action` → record (sorted, as Syncshell sorts keys).
     records: BTreeMap<String, Record>,
     index: usize,
+    stores: u64,
 }
 
 /// An event's data decoded like Go's `json.Unmarshal` into a struct: absent
@@ -69,6 +78,14 @@ struct LocalIndex {
     filenames: Vec<String>,
 }
 
+/// The files of an update that are looked up.
+fn local_index_files(data: &LocalIndex) -> impl Iterator<Item = &str> {
+    data.filenames
+        .iter()
+        .take(MAX_LOCAL_INDEX_FILES)
+        .map(String::as_str)
+}
+
 #[derive(Deserialize, Default)]
 struct Item {
     #[serde(default, deserialize_with = "nullable")]
@@ -91,6 +108,24 @@ fn is_directory(kind: &Value) -> bool {
         Value::String(text) => text.to_lowercase().contains("directory"),
         Value::Number(number) => number.as_f64() == Some(1.0),
         _ => false,
+    }
+}
+
+/// What an event batch keeps of one file's lookup. A reply's `type` can be
+/// any JSON value of up to a whole reply; only its meaning is kept, so the
+/// batch holds two flags per file whatever the replies' size.
+#[derive(Clone, Copy, Debug, PartialEq)]
+struct Lookup {
+    directory: bool,
+    deleted: bool,
+}
+
+impl From<&FileEntry> for Lookup {
+    fn from(entry: &FileEntry) -> Self {
+        Self {
+            directory: is_directory(&entry.kind),
+            deleted: entry.deleted,
+        }
     }
 }
 
@@ -123,7 +158,9 @@ impl Activities {
             },
             device_id: bounded_identifier(device_id),
             expires: now + ACTIVITY_HOLD,
+            stored: self.stores,
         };
+        self.stores += 1;
         let exists = self.records.contains_key(&key);
         let before = self.records.len();
         self.records.retain(|current, r| {
@@ -131,10 +168,16 @@ impl Activities {
         });
         let replaced = self.records.len() != before;
         self.records.insert(key, record);
+        // Over the cap the record stored longest ago goes, never the one just
+        // stored (Syncshell drops the key that sorts first, which can be it).
         if self.records.len() > MAX_ACTIVITY
-            && let Some(first) = self.records.keys().next().cloned()
+            && let Some(oldest) = self
+                .records
+                .iter()
+                .min_by_key(|(_, r)| r.stored)
+                .map(|(key, _)| key.clone())
         {
-            self.records.remove(&first);
+            self.records.remove(&oldest);
         }
         !exists || replaced
     }
@@ -241,13 +284,42 @@ impl Activities {
 impl Session {
     /// Applies activity events; true when the rotation changed.
     pub fn process_activity_events(&self, events: &[Event], now: Instant) -> bool {
+        // The files of every `LocalIndexUpdated` event are looked up first, in
+        // one set of rounds, so a poll of many events waits 150 ms in all for
+        // deletions to land, not 150 ms per event.
+        let updates: Vec<Option<LocalIndex>> = events
+            .iter()
+            .map(|event| {
+                (event.kind == "LocalIndexUpdated")
+                    .then(|| data::<LocalIndex>(event))
+                    .flatten()
+                    .filter(|data| !data.folder.is_empty())
+            })
+            .collect();
+        let files = updates
+            .iter()
+            .flatten()
+            .flat_map(|data| local_index_files(data).map(move |name| (data.folder.as_str(), name)));
+        let infos = self.current_file_infos(files, now + BATCH_TIMEOUT);
         let mut activities = self.activity.lock().unwrap_or_else(|e| e.into_inner());
         let mut changed = false;
-        for event in events {
+        for (event, update) in events.iter().zip(&updates) {
             changed = match event.kind.as_str() {
                 "RemoteDownloadProgress" => activities.remote_progress(event, now),
                 "DownloadProgress" => activities.download_progress(event, now),
-                "LocalIndexUpdated" => self.local_index(&mut activities, event, now),
+                "LocalIndexUpdated" => update.as_ref().is_some_and(|data| {
+                    let mut stored = false;
+                    for name in local_index_files(data) {
+                        let action =
+                            match infos.get(&(data.folder.as_str(), name)).copied().flatten() {
+                                Some(entry) if entry.deleted => "removing",
+                                Some(entry) if entry.directory => continue,
+                                _ => "syncing",
+                            };
+                        stored |= activities.store(&data.folder, name, action, "", now);
+                    }
+                    stored
+                }),
                 "ItemStarted" => activities.item_started(event, now),
                 "ItemFinished" => activities.item_finished(event),
                 "DeviceDisconnected" => activities.device_disconnected(event),
@@ -257,58 +329,66 @@ impl Session {
         changed
     }
 
-    fn local_index(&self, activities: &mut Activities, event: &Event, now: Instant) -> bool {
-        let Some(data) = data::<LocalIndex>(event) else {
-            return false;
-        };
-        if data.folder.is_empty() {
-            return false;
-        }
-        let mut changed = false;
-        for name in data.filenames.iter().take(MAX_LOCAL_INDEX_FILES) {
-            let (info, failed) = self.current_file_info(&data.folder, name);
-            let entry: Option<FileEntry> = info.local.or(info.global);
-            let Some(entry) = entry.filter(|_| !failed) else {
-                changed = activities.store(&data.folder, name, "syncing", "", now) || changed;
-                continue;
-            };
-            if is_directory(&entry.kind) && !entry.deleted {
-                let _ = self.client.rescan_subdirectory(&data.folder, name);
-                continue;
+    // One result per distinct path, in first-seen request order. Files beyond
+    // the budget keep the usual "syncing" fallback. Directory rescans also
+    // share the deadline and happen before taking the rotation lock.
+    fn current_file_infos<'a>(
+        &self,
+        files: impl Iterator<Item = (&'a str, &'a str)>,
+        deadline: Instant,
+    ) -> BTreeMap<(&'a str, &'a str), Option<Lookup>> {
+        let mut budget = RequestBudget::new(deadline, MAX_BATCH_LOOKUPS);
+        let mut infos = BTreeMap::new();
+        let mut pending = Vec::new();
+        for file in files {
+            if infos.insert(file, None).is_none() {
+                pending.push(file);
             }
-            let action = if entry.deleted { "removing" } else { "syncing" };
-            changed = activities.store(&data.folder, name, action, "", now) || changed;
+            if pending.len() == MAX_BATCH_LOOKUPS {
+                break;
+            }
         }
-        changed
-    }
-
-    /// Up to three reads 50 and 100 ms apart, settling early on a deletion;
-    /// the bool is "the last attempt failed and no earlier one succeeded".
-    fn current_file_info(&self, folder_id: &str, name: &str) -> (FileInfo, bool) {
-        let mut info = FileInfo::default();
-        let mut failed = false;
-        for attempt in 0..3u32 {
-            match self.client.file_info(folder_id, name) {
-                Ok(candidate) if candidate.local.is_some() || candidate.global.is_some() => {
-                    failed = false;
-                    let deleted = candidate
-                        .local
-                        .as_ref()
-                        .or(candidate.global.as_ref())
-                        .is_some_and(|e| e.deleted);
-                    info = candidate;
-                    if deleted {
-                        return (info, false);
+        let mut answered = true;
+        for attempt in 0..3 {
+            let delay = Duration::from_millis(50 * attempt);
+            if pending.is_empty() || !answered || budget.time_left() <= delay {
+                break;
+            }
+            if !delay.is_zero() {
+                thread::sleep(delay);
+            }
+            pending.retain(|&(folder, name)| {
+                if !answered || budget.time_left().is_zero() {
+                    return false;
+                }
+                match self.client.file_info(folder, name, &mut budget) {
+                    Ok(candidate) => match candidate.local.as_ref().or(candidate.global.as_ref()) {
+                        Some(entry) => {
+                            infos.insert((folder, name), Some(Lookup::from(entry)));
+                            !entry.deleted
+                        }
+                        None => true,
+                    },
+                    Err(error) => {
+                        infos.insert((folder, name), None);
+                        answered = error.code == Code::Http;
+                        answered
                     }
                 }
-                Ok(_) => {}
-                Err(_) => failed = true,
+            });
+        }
+        let mut rescans = RequestBudget::new(deadline, MAX_BATCH_RESCANS);
+        for (&(folder, name), entry) in &infos {
+            if !answered || rescans.time_left().is_zero() {
+                break;
             }
-            if attempt < 2 {
-                thread::sleep(Duration::from_millis(50 * u64::from(attempt + 1)));
+            if entry.is_some_and(|e| e.directory && !e.deleted)
+                && let Err(error) = self.client.rescan_subdirectory(folder, name, &mut rescans)
+            {
+                answered = error.code == Code::Http;
             }
         }
-        (info, failed)
+        infos
     }
 
     /// Publishes the rotation (Syncshell `publishActivity`).
@@ -325,6 +405,10 @@ impl Session {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::core::client::tests::{client_for, peer, reply};
+    use crate::core::session::Operational;
+    use crate::core::systemd::{Binding, Target};
+    use std::sync::{Arc, Mutex};
 
     fn event(kind: &str, data: Value) -> Event {
         Event {
@@ -332,6 +416,298 @@ mod tests {
             kind: kind.into(),
             data: Some(data),
         }
+    }
+
+    /// A session against a loopback Syncthing that answers each request with
+    /// `answer(target, how often this target was asked before)`; the second
+    /// value is every request line, in order.
+    fn syncthing(
+        answer: impl Fn(&str, usize) -> String + Send + 'static,
+    ) -> (Session, Arc<Mutex<Vec<String>>>) {
+        let asked = Mutex::new(BTreeMap::<String, usize>::new());
+        let (port, heads) = peer(move |_, head| {
+            let target = head.split(' ').nth(1).unwrap_or("").to_string();
+            let mut asked = asked.lock().unwrap();
+            let count = asked.entry(target.clone()).or_default();
+            *count += 1;
+            answer(&target, *count - 1)
+        });
+        let session = Session::new(
+            client_for(port),
+            Target::default(),
+            String::new(),
+            Binding::default(),
+            String::new(),
+            Operational {
+                probe_interval: Duration::from_secs(15),
+                refresh_interval: Duration::from_secs(60),
+            },
+        );
+        (session, heads)
+    }
+
+    fn file(deleted: bool) -> String {
+        reply(
+            "200 OK",
+            "",
+            &format!(r#"{{"local":{{"type":"FILE_INFO_TYPE_FILE","deleted":{deleted}}}}}"#),
+        )
+    }
+
+    fn local_index(names: &[&str]) -> Event {
+        event(
+            "LocalIndexUpdated",
+            serde_json::json!({"folder": "f", "filenames": names}),
+        )
+    }
+
+    fn requests(heads: &Mutex<Vec<String>>) -> Vec<String> {
+        heads
+            .lock()
+            .unwrap()
+            .iter()
+            .map(|head| head.lines().next().unwrap_or("").to_string())
+            .collect()
+    }
+
+    fn actions(session: &Session, now: Instant) -> Vec<(String, String)> {
+        session
+            .activity
+            .lock()
+            .unwrap()
+            .rotation(false, now)
+            .files
+            .into_iter()
+            .map(|f| (f.path, f.action))
+            .collect()
+    }
+
+    #[test]
+    fn a_local_index_update_waits_for_deletions_once_not_per_file() {
+        // "z-gone" is deleted by the time of its second read.
+        let (session, heads) =
+            syncthing(|target, count| file(target.ends_with("file=z-gone") && count > 0));
+        let names: Vec<String> = (0..15).map(|i| format!("k{i:02}")).collect();
+        let mut all: Vec<&str> = names.iter().map(String::as_str).collect();
+        all.push("z-gone");
+        let now = Instant::now();
+        let started = Instant::now();
+        assert!(session.process_activity_events(&[local_index(&all)], now));
+        // Each file waits 50 and 100 ms for a deletion to land: 150 ms for
+        // the whole event, where 150 ms per file came to 2.4 s.
+        let took = started.elapsed();
+        assert!(took < Duration::from_secs(2), "{took:?}");
+        let requests = requests(&heads);
+        assert_eq!(requests.len(), 15 * 3 + 2, "{requests:?}");
+        let actions = actions(&session, now);
+        assert_eq!(actions.len(), 12);
+        assert!(
+            actions.contains(&("z-gone".into(), "removing".into())),
+            "{actions:?}"
+        );
+    }
+
+    #[test]
+    fn a_batch_of_local_index_updates_waits_for_deletions_once() {
+        let (session, heads) = syncthing(|_, _| file(false));
+        let names: Vec<String> = (0..20).map(|i| format!("k{i:02}")).collect();
+        let events: Vec<Event> = names.iter().map(|name| local_index(&[name])).collect();
+        let now = Instant::now();
+        let started = Instant::now();
+        assert!(session.process_activity_events(&events, now));
+        // The batch waits 150 ms in all, where 150 ms per event came to 3 s.
+        let took = started.elapsed();
+        assert!(took < Duration::from_secs(2), "{took:?}");
+        assert!(
+            requests(&heads).len() <= 48,
+            "the batch exceeded its request budget"
+        );
+        assert_eq!(actions(&session, now).len(), 12);
+    }
+
+    #[test]
+    fn duplicate_directories_share_lookups_and_rescans() {
+        let (session, heads) = syncthing(|_, _| reply("200 OK", "", r#"{"local":{"type":1}}"#));
+        let event = || local_index(&["photos", "photos"]);
+        session.process_activity_events(&[event(), event()], Instant::now());
+        let heads = requests(&heads);
+        assert_eq!(heads.iter().filter(|h| h.starts_with("GET ")).count(), 3);
+        assert_eq!(heads.iter().filter(|h| h.starts_with("POST ")).count(), 1);
+    }
+
+    #[test]
+    fn a_full_update_can_still_rescan_its_directories() {
+        let (session, heads) = syncthing(|_, _| reply("200 OK", "", r#"{"local":{"type":1}}"#));
+        let names: Vec<String> = (0..16).map(|i| format!("dir-{i}")).collect();
+        let files: Vec<_> = names.iter().map(String::as_str).collect();
+        session.process_activity_events(&[local_index(&files)], Instant::now());
+        let heads = requests(&heads);
+        assert_eq!(
+            heads.iter().filter(|h| h.starts_with("POST ")).count(),
+            names.len()
+        );
+    }
+
+    #[test]
+    fn the_activity_rotation_remains_available_during_file_requests() {
+        let (started, waiting) = std::sync::mpsc::channel();
+        let (release, gate) = std::sync::mpsc::channel();
+        let (session, _) = syncthing(move |_, _| {
+            started.send(()).unwrap();
+            gate.recv_timeout(Duration::from_secs(5)).unwrap();
+            file(true)
+        });
+        thread::scope(|scope| {
+            scope.spawn(|| {
+                session.process_activity_events(&[local_index(&["held"])], Instant::now())
+            });
+            waiting.recv_timeout(Duration::from_secs(5)).unwrap();
+            let available = session.activity.try_lock().is_ok();
+            release.send(()).unwrap();
+            assert!(
+                available,
+                "the HTTP lookup blocked readers of the activity rotation"
+            );
+        });
+    }
+
+    #[test]
+    fn a_stalled_lookup_settles_within_the_batch_deadline() {
+        let (started, request) = std::sync::mpsc::channel();
+        let (release, gate) = std::sync::mpsc::channel();
+        let (finished, result) = std::sync::mpsc::channel();
+        let (session, _) = syncthing(move |_, _| {
+            started.send(()).unwrap();
+            gate.recv_timeout(Duration::from_secs(10)).unwrap();
+            file(true)
+        });
+        thread::scope(|scope| {
+            scope.spawn(|| {
+                finished
+                    .send(
+                        session.process_activity_events(&[local_index(&["held"])], Instant::now()),
+                    )
+                    .unwrap();
+            });
+            request.recv_timeout(Duration::from_secs(5)).unwrap();
+            // Well below the ordinary 15-second request timeout. Release the
+            // fixture even on failure so the worker can always finish.
+            let settled = result.recv_timeout(Duration::from_secs(4));
+            release.send(()).unwrap();
+            assert_eq!(settled, Ok(true), "a stalled lookup outlived the batch");
+        });
+    }
+
+    #[test]
+    fn a_lookup_without_an_answer_ends_the_lookups_of_the_batch() {
+        // Syncthing drops every lookup: the first one ends the batch, where
+        // each of the 16 + 2 files was asked three times, every request
+        // waiting for its own deadline against a Syncthing that hangs.
+        let (session, heads) = syncthing(|_, _| String::new());
+        let names: Vec<String> = (0..16).map(|i| format!("k{i:02}")).collect();
+        let first: Vec<&str> = names.iter().map(String::as_str).collect();
+        let now = Instant::now();
+        assert!(
+            session.process_activity_events(&[local_index(&first), local_index(&["x", "y"])], now)
+        );
+        assert_eq!(requests(&heads).len(), 1);
+        // A file that could not be looked up shows as syncing.
+        let actions = actions(&session, now);
+        assert_eq!(actions.len(), 12);
+        assert!(
+            actions.iter().all(|(_, action)| action == "syncing"),
+            "{actions:?}"
+        );
+
+        // A rescan without an answer ends the rescans of the batch too. The
+        // lookups of the whole batch come first.
+        let (session, heads) = syncthing(|target, _| {
+            if target.starts_with("/rest/db/scan") {
+                String::new()
+            } else {
+                reply(
+                    "200 OK",
+                    "",
+                    r#"{"local":{"type":"FILE_INFO_TYPE_DIRECTORY","deleted":false}}"#,
+                )
+            }
+        });
+        session.process_activity_events(&[local_index(&["photos"]), local_index(&["x"])], now);
+        let requests = requests(&heads);
+        assert_eq!(requests.len(), 2 * 3 + 1, "{requests:?}");
+        assert!(
+            requests[6].starts_with("POST /rest/db/scan?folder=f&sub=photos "),
+            "{requests:?}"
+        );
+    }
+
+    #[test]
+    fn large_type_fields_still_distinguish_directories_from_files() {
+        // A large `type` value is read for its meaning only.
+        let padding = "x".repeat(64 << 10);
+        let (session, _) = syncthing(move |target, _| {
+            let kind = if target.ends_with("file=photos") {
+                Value::from(format!("{padding}_DIRECTORY"))
+            } else {
+                Value::from(vec![padding.clone()])
+            };
+            let body = serde_json::json!({"global": {"type": kind, "deleted": false}});
+            reply("200 OK", "", &body.to_string())
+        });
+        let now = Instant::now();
+        session.process_activity_events(&[local_index(&["photos", "notes"])], now);
+        assert_eq!(actions(&session, now), [("notes".into(), "syncing".into())]);
+    }
+
+    #[test]
+    fn a_file_not_in_the_index_yet_is_read_again() {
+        // An HTTP status reply is an answer: the file is read again and the
+        // other files are still looked up.
+        let (session, heads) = syncthing(|target, count| {
+            if target.ends_with("file=new") && count < 2 {
+                reply("404 Not Found", "", "")
+            } else {
+                file(true)
+            }
+        });
+        let now = Instant::now();
+        assert!(session.process_activity_events(&[local_index(&["new", "old"])], now));
+        assert_eq!(requests(&heads).len(), 3 + 1);
+        assert_eq!(
+            actions(&session, now),
+            [
+                ("new".to_string(), "removing".to_string()),
+                ("old".to_string(), "removing".to_string())
+            ]
+        );
+    }
+
+    #[test]
+    fn the_cap_drops_the_oldest_record_never_the_one_just_stored() {
+        let now = Instant::now();
+        let mut a = Activities::default();
+        for index in 1..=12 {
+            assert!(a.store("f", &format!("b{index:02}"), "syncing", "", now));
+        }
+        // "a" sorts before every other key and is the newest record.
+        assert!(a.store("f", "a", "syncing", "", now));
+        let paths = |a: &mut Activities| -> Vec<String> {
+            a.rotation(false, now)
+                .files
+                .into_iter()
+                .map(|f| f.path)
+                .collect()
+        };
+        let shown = paths(&mut a);
+        assert_eq!(shown.len(), 12);
+        assert_eq!(shown[0], "a");
+        assert!(!shown.contains(&"b01".to_string()), "{shown:?}");
+        // Storing a record again makes it new: b03 goes before b02.
+        assert!(!a.store("f", "b02", "syncing", "", now));
+        assert!(a.store("f", "c", "syncing", "", now));
+        let shown = paths(&mut a);
+        assert!(shown.contains(&"b02".to_string()), "{shown:?}");
+        assert!(!shown.contains(&"b03".to_string()), "{shown:?}");
     }
 
     #[test]

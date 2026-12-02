@@ -153,10 +153,13 @@ fn syncthing_config_path() -> Option<String> {
         .max_output(MAX_PATHS_OUTPUT)
         .run()
         .ok()?;
-    if !output.success() {
-        return None;
-    }
-    let text = String::from_utf8_lossy(&output.stdout);
+    output
+        .success()
+        .then(|| parse_config_path(&output.stdout))?
+}
+
+pub(super) fn parse_config_path(stdout: &[u8]) -> Option<String> {
+    let text = String::from_utf8_lossy(stdout);
     let lines: Vec<&str> = text.split('\n').collect();
     for (index, line) in lines.iter().enumerate() {
         if line.trim() != "Configuration file:" || index + 1 >= lines.len() {

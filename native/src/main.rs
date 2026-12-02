@@ -37,6 +37,24 @@
 //! connection and per Syncthing restart (a failed read leaves it out, never an
 //! error), and a connected device carries `version` (its `clientVersion`).
 //! Both are kept only when they are at most 40 printable ASCII characters.
+//! Where the Go core is wrong, the port differs: over 12 activity records the
+//! oldest goes (Go drops the one whose key sorts first, which can be the
+//! newest); the `LocalIndexUpdated` events of one poll wait for deletions
+//! once, not once per file, keeping of each file's lookup only whether it is
+//! a directory and whether it is deleted, and a lookup that gets no usable
+//! answer ends the lookups of its event batch. A chunked reply needs size
+//! lines of hex digits that end in CRLF, CRLF after each chunk and at most
+//! 16 KiB of size-line overhead beyond its data, as in Go's net/http, and at
+//! most 8 KiB of trailers. The unit's `ExecStart` argv and `Environment`
+//! come from systemd's bus with every argument whole (Go splits
+//! `systemctl show`'s text, which joins argv with spaces, on whitespace): a
+//! `--home`, `--config`, `STHOMEDIR` or `STCONFDIR` directory with a space
+//! matches its unit, and a unit for `/srv/Sync -archive` doesn't match a
+//! selected `/srv/Sync`. Only a unit whose `ExecStart` runs syncthing itself
+//! in explicit or default serve mode can match. A shell, env or a script gets no
+//! controls, since the core does not parse that command string, and so
+//! does one with a `$` in an argument, since systemd expands `$NAME`,
+//! `${NAME}` and `$$` only when it starts the unit.
 //!
 //! - Flags (Go `flag` syntax: `-x` or `--x`, `=value` or the next argument,
 //!   booleans only as `=value`; the last repetition wins): `--config`,
@@ -66,7 +84,8 @@
 //!   `unix://` URL's path percent-decoded like Go's `URL.Path`), no proxy;
 //!   3 s connect (a host name's lookup included; at most 8 lookups in
 //!   flight), 4 s TLS handshake, 8 s to the response headers,
-//!   15 s per request (70 s for the event long-poll), all absolute (a peer
+//!   15 s per request and across the network reads of a full refresh
+//!   (70 s for the event long-poll), all absolute (a peer
 //!   that trickles bytes can't stretch them), 8 MiB per response, two idle
 //!   keep-alive connections. With TLS on, the GUI certificate
 //!   `https-cert.pem` next to `config.xml` is pinned (exact certificate,
@@ -82,11 +101,28 @@
 //!   `lifecycle.stop`; every other name is `unsupported_action`.
 //! - Children: `systemctl --user show <unit> --no-pager --property=LoadState
 //!   --property=ActiveState --property=UnitFileState --property=FragmentPath
-//!   --property=ExecStart --property=Environment` (3 s) and
-//!   `systemctl --user start|stop <unit>` (10 s), only for the authorized
-//!   unit; `syncthing paths` during discovery. Each gets stdin `/dev/null`,
-//!   its own process group (killed as a group on timeout), death with this
-//!   process, and its output captured, capped at 64 KiB and never shown.
+//!   --property=MainPID --property=InvocationID` and
+//!   `busctl --user --json=short get-property org.freedesktop.systemd1
+//!   <unit object path> org.freedesktop.systemd1.Service ExecStart
+//!   Environment EnvironmentFiles UnsetEnvironment` (3 s each). A running
+//!   unit's same-user MainPID, executable and argv must match before reading
+//!   its invocation ID and directory variables from its pinned proc directory
+//!   (64 KiB per file). An authenticated `/rest/system/paths` response supplies
+//!   the running config and data lock. At most 512 KiB of `/proc/locks` nominates
+//!   up to 16 lock owners. Only the pinned MainPID or its same-user direct child
+//!   with the same executable may supply `fd/<n>` and `fdinfo/<n>`. Within 4096
+//!   entries and eight 64 KiB fdinfo reads, match device/inode, mount and the
+//!   owner's exclusive whole-file flock. During a transport outage, a default
+//!   needs the same invocation, process start time, descriptor and pinned inode;
+//!   explicit launch directories can identify a unit without the API. A stopped
+//!   unit uses the manager's Environment plus unit overrides to resolve its next
+//!   launch with `syncthing paths`. Discovery also uses `syncthing paths`.
+//!   Only the authorized unit can receive `systemctl --user start|stop <unit>`
+//!   (10 s). The core verifies the target before the command and polls for
+//!   a matched active or inactive unit afterward (10 s per phase). Each child
+//!   gets stdin `/dev/null`, its own process group (killed as a group on
+//!   timeout), death with this process, and its output captured, capped at
+//!   64 KiB and never shown.
 //! - Exit: 0 after `end` (`shutdown` or end of stdin); 1 after `fatal` or
 //!   when stdout fails. `RLIMIT_CORE` is 0. SIGTERM ends it at once.
 //!

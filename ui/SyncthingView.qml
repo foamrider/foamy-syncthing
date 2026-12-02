@@ -22,11 +22,16 @@ PanelKeyCatcher {
 
   property QtObject service: null
   property var settings: ({})
+  // The FoamyPrefsQueue the settings save through: a choice linked to it
+  // shows the saved value again at once when the queue refuses its pick.
+  property QtObject queue: null
   property bool opened: true
   property bool editingSettings: false
   property bool saving: false
   property string settingsError: ""
   property bool retryable: false
+  // The folder chooser's error, shown on the Add folder page it opens from.
+  property string pickerError: ""
   // The folder chooser is open (the popup closes meanwhile; keep the form).
   property bool browsing: false
 
@@ -53,6 +58,10 @@ PanelKeyCatcher {
     return pendingOffers.length ? String(pendingOffers[0].value) : ""
   }
   property string lastNotice: ""
+  // What status colours on the hero band are measured on: an opaque bound
+  // of its strongest tint, the wash's start under the full glow
+  // (FoamyHeroBand paints the glow over the wash).
+  readonly property color bandSurface: Qt.tint(FoamyPalette.bandFill, FoamyPalette.bandGlow)
 
   readonly property bool online: !!service && service.online
   readonly property bool canManage: online && !service.folderMutationBusy
@@ -68,11 +77,7 @@ PanelKeyCatcher {
   readonly property var folderRows: service ? service.folderRows : []
   readonly property var pendingOffers: service ? service.pendingOfferRows : []
   readonly property string notice: service ? service.folderMutationNotice : ""
-  readonly property string errorText: {
-    if (!service)
-      return ""
-    return service.folderMutationError || service.controlError || service.folderPreparationError || service.packageError || service.conflictScanError || service.lastError || ""
-  }
+  readonly property string errorText: PanelModel.overviewError(service)
   // The title row's meta: how many devices are online. When Syncthing is not
   // reachable the hero title already says why, so the meta stays empty.
   readonly property string deviceLine: PanelModel.remoteDeviceLine(service, FoamyI18n.t)
@@ -116,7 +121,8 @@ PanelKeyCatcher {
 
   // ---- cursor: tabs, rows, then the header actions ------------------------------
   readonly property int rowCount: tab === "folders" ? folderKeys.count : deviceKeys.count
-  readonly property int firstRowStop: 2
+  // Stop 0 is the tab row; ←/→ move between its tabs.
+  readonly property int firstRowStop: 1
   readonly property int toggleStop: firstRowStop + rowCount
   readonly property int webStop: toggleStop + 1
   readonly property int settingsStop: toggleStop + 2
@@ -132,9 +138,10 @@ PanelKeyCatcher {
   onMoveRequested: function (dx, dy) {
     if (dy !== 0)
       cursor.move(dy)
-    else if (cursor.index >= 0 && cursor.index < firstRowStop) {
-      setTab(dx > 0 ? "devices" : "folders")
-      cursor.hover(dx > 0 ? 1 : 0)
+    else if (cursor.at(0)) {
+      // moveCursor moves within the tab row, not through FoamyCursor.move().
+      cursor.byKeys = true
+      tabs.moveCursor(dx)
     } else
       cursor.move(dx)
   }
@@ -179,9 +186,6 @@ PanelKeyCatcher {
     } else {
       addOpen = false
       forgetFolderId = ""
-      Qt.callLater(function () {
-        root.forceActiveFocus()
-      })
     }
   }
 
@@ -249,9 +253,7 @@ PanelKeyCatcher {
     if (index < 0)
       return
     if (index === 0)
-      setTab("folders")
-    else if (index === 1)
-      setTab("devices")
+      tabs.activateCursor()
     else if (index < toggleStop)
       toggleRow(rowKey(index - firstRowStop))
     else if (index === toggleStop)
@@ -270,16 +272,27 @@ PanelKeyCatcher {
       service.toggleService()
   }
 
+  function clearPreparationError(svc) {
+    if (svc)
+      svc.clearFolderPreparationError()
+  }
+  onAddOpenChanged: {
+    if (!addOpen)
+      clearPreparationError(service)
+  }
+
   // Add folder: opened from Settings; the Panel fills the path after browsing.
   function openAdd(pendingValue) {
     if (!canManage)
       return
     service.clearFolderMutationMessage()
+    clearPreparationError(service)
     addForm.reset()
     addOpen = true
-    service.requestFolderIdSuggestion()
     if (pendingValue)
       addForm.applyPendingFolder(pendingValue)
+    else
+      service.requestFolderIdSuggestion()
     addPage.resetScroll()
     Qt.callLater(addForm.focusPath)
   }
@@ -299,6 +312,7 @@ PanelKeyCatcher {
       return
     forgetFolderId = folder.id
     confirm.selectedIndex = 0
+    confirm.selectedByKeys = false
     Qt.callLater(confirm.forceActiveFocus)
   }
   function confirmUnlink() {
@@ -313,15 +327,16 @@ PanelKeyCatcher {
     Qt.callLater(settingsPage.focusBack)
   }
 
-  function statusColor(state) {
+  // `surface`: what the text is drawn on, when not the popup background.
+  function statusColor(state, surface) {
     if (state === "Error" || state === "Out of sync" || state === "Conflicts")
-      return FoamyPalette.onSurface(FoamyPalette.error)
+      return FoamyPalette.onSurface(FoamyPalette.error, surface)
     if (state === "Syncing" || state === "Scanning" || state === "Checking")
       return Commons.Color.accent
     if (state === "Connected" || state === "Up to date")
-      return FoamyPalette.onSurface(FoamyPalette.success)
+      return FoamyPalette.onSurface(FoamyPalette.success, surface)
     if (state === "Paused" || state === "Waiting to sync")
-      return FoamyPalette.onSurface(FoamyPalette.warning)
+      return FoamyPalette.onSurface(FoamyPalette.warning, surface)
     return FoamyPalette.mutedText
   }
   function statusIcon(state) {
@@ -371,6 +386,7 @@ PanelKeyCatcher {
       title: FoamyI18n.t("Syncthing")
       meta: root.headerMeta
       settingsHasCursor: cursor.at(root.settingsStop)
+      cursorByKeys: cursor.byKeys
       onSettingsClicked: root.settingsRequested()
       onSettingsHovered: function (hovered) {
         if (hovered)
@@ -383,6 +399,7 @@ PanelKeyCatcher {
           spinning: root.opened && !!root.service && root.service.serviceActionRunning
           actionEnabled: !!root.service && (root.service.canInstall || root.service.canControlService) && !root.service.serviceActionRunning && !root.service.folderMutationBusy
           hasCursor: cursor.at(root.toggleStop)
+          cursorByKeys: cursor.byKeys
           foreground: FoamyPalette.secondaryText
           onHoveredChanged: if (hovered)
             cursor.hover(root.toggleStop)
@@ -393,6 +410,7 @@ PanelKeyCatcher {
           tooltipText: FoamyI18n.t("Open the Syncthing Web UI") + " · W"
           actionEnabled: root.online
           hasCursor: cursor.at(root.webStop)
+          cursorByKeys: cursor.byKeys
           foreground: FoamyPalette.secondaryText
           onHoveredChanged: if (hovered)
             cursor.hover(root.webStop)
@@ -412,13 +430,15 @@ PanelKeyCatcher {
             Layout.fillWidth: true
             text: FoamyI18n.t(root.summary.title)
             wrapMode: Text.WordWrap
-            color: root.service && root.service.hasProblems ? Commons.Color.urgent : FoamyPalette.text
+            objectName: "heroTitle"
+            color: root.service && root.service.hasProblems ? FoamyPalette.onSurface(FoamyPalette.error, root.bandSurface) : FoamyPalette.text
             font.pixelSize: FoamyStyle.font.display
           }
           Label {
             Layout.fillWidth: true
             visible: text !== ""
-            text: FoamyI18n.t(root.summary.detail)
+            objectName: "heroDetail"
+            text: root.summary.detail
             wrapMode: Text.WordWrap
             color: FoamyPalette.secondaryText
             font.pixelSize: FoamyStyle.font.bodySmall
@@ -439,6 +459,7 @@ PanelKeyCatcher {
           Layout.preferredHeight: Style.space(64)
           Layout.alignment: Qt.AlignVCenter
           progress: root.summary.progress
+          successColor: FoamyPalette.onSurface(FoamyPalette.success, root.bandSurface)
         }
       }
     }
@@ -449,6 +470,8 @@ PanelKeyCatcher {
       Layout.leftMargin: FoamyStyle.padding
       Layout.rightMargin: FoamyStyle.padding
       Layout.topMargin: visibleChildren.length > 0 ? FoamyStyle.gapLarge : 0
+      // Keeps the tab row's cursor highlight clear of the last line.
+      Layout.bottomMargin: visibleChildren.length > 0 ? FoamyStyle.gap : 0
       spacing: FoamyStyle.gapSmall
       Label {
         Layout.fillWidth: true
@@ -471,7 +494,7 @@ PanelKeyCatcher {
         visible: text !== ""
         text: root.errorText
         wrapMode: Text.WordWrap
-        color: Commons.Color.urgent
+        color: FoamyPalette.onSurface(FoamyPalette.error)
         font.pixelSize: FoamyStyle.font.bodySmall
         Accessible.role: Accessible.AlertMessage
       }
@@ -499,26 +522,31 @@ PanelKeyCatcher {
       }
     }
 
-    // Tabs
-    RowLayout {
+    // Tabs: the body's full width; the row insets its tabs itself.
+    FoamyTabs {
+      id: tabs
+      objectName: "overviewTabs"
       Layout.fillWidth: true
-      Layout.topMargin: FoamyStyle.gapLarge
-      Layout.leftMargin: FoamyStyle.gapLarge
-      Layout.rightMargin: FoamyStyle.gapLarge
-      spacing: FoamyStyle.gapSmall
-      TabStop {
-        view: "folders"
-        iconName: "folder"
-        stop: 0
-        label: FoamyI18n.t("Folders")
-        count: folderKeys.count
-      }
-      TabStop {
-        view: "devices"
-        iconName: "devices"
-        stop: 1
-        label: FoamyI18n.t("Devices")
-        count: deviceKeys.count
+      value: root.tab
+      hasCursor: cursor.at(0)
+      cursorByKeys: cursor.byKeys
+      model: [
+        {
+          value: "folders",
+          text: FoamyI18n.t("Folders"),
+          iconName: "folder",
+          count: folderKeys.count
+        },
+        {
+          value: "devices",
+          text: FoamyI18n.t("Devices"),
+          iconName: "devices",
+          count: deviceKeys.count
+        }
+      ]
+      onHovered: cursor.hover(0)
+      onActivated: function (value) {
+        root.setTab(value)
       }
     }
 
@@ -613,7 +641,7 @@ PanelKeyCatcher {
         width: parent.width
         text: root.service ? root.service.folderMutationError : ""
         wrapMode: Text.WordWrap
-        color: Commons.Color.urgent
+        color: FoamyPalette.onSurface(FoamyPalette.error)
         font.pixelSize: FoamyStyle.font.bodySmall
         Accessible.role: Accessible.AlertMessage
       }
@@ -681,6 +709,8 @@ PanelKeyCatcher {
         label: FoamyI18n.t("Warn when fewer devices are connected")
         description: FoamyI18n.t("This device counts too.")
         value: String(Prefs.value(Schema.fields, root.settings, "minimumConnectedDevices"))
+        queue: root.queue
+        queueKey: "minimumConnectedDevices"
         options: {
           var current = Prefs.value(Schema.fields, root.settings, "minimumConnectedDevices")
           var rows = [
@@ -713,6 +743,8 @@ PanelKeyCatcher {
         compact: true
         label: FoamyI18n.t("Refresh every")
         value: String(Prefs.value(Schema.fields, root.settings, "refreshIntervalSec"))
+        queue: root.queue
+        queueKey: "refreshIntervalSec"
         options: [
           {
             value: "60",
@@ -741,6 +773,8 @@ PanelKeyCatcher {
         compact: true
         label: FoamyI18n.t("Refresh while the popup is open every")
         value: String(Prefs.value(Schema.fields, root.settings, "openRefreshIntervalSec"))
+        queue: root.queue
+        queueKey: "openRefreshIntervalSec"
         options: [
           {
             value: "2",
@@ -781,6 +815,7 @@ PanelKeyCatcher {
       width: parent.width
       service: root.service
       browsing: root.browsing
+      browseError: root.pickerError
       onBrowseRequested: root.browseRequested()
       onAdded: root.closeAdd()
     }
@@ -806,43 +841,6 @@ PanelKeyCatcher {
   }
 
   // ---- components ----------------------------------------------------------------------
-  component TabStop: FoamyCursorSurface {
-    id: tabStop
-    required property string view
-    required property string iconName
-    required property int stop
-    required property string label
-    required property int count
-    Layout.fillWidth: true
-    implicitHeight: FoamyStyle.rowHeight
-    hasCursor: cursor.at(stop)
-    current: root.tab === view
-    onHovered: cursor.hover(stop)
-    onClicked: root.setTab(view)
-    Accessible.role: Accessible.PageTab
-    Accessible.name: label
-    Accessible.selected: current
-    Row {
-      anchors.centerIn: parent
-      spacing: FoamyStyle.gap
-      FoamyIcon {
-        anchors.verticalCenter: parent.verticalCenter
-        width: FoamyStyle.iconSize
-        height: width
-        name: tabStop.iconName
-        color: FoamyPalette.secondaryText
-      }
-      Text {
-        anchors.verticalCenter: parent.verticalCenter
-        text: tabStop.label + "  " + FoamyI18n.number(tabStop.count)
-        textFormat: Text.PlainText
-        color: FoamyPalette.text
-        font.family: FoamyStyle.fontFamily
-        font.pixelSize: FoamyStyle.font.body
-      }
-    }
-  }
-
   component OverviewRow: FoamyCursorSurface {
     id: rowItem
     required property string key
@@ -853,10 +851,14 @@ PanelKeyCatcher {
       })
     readonly property bool isExpanded: !!root.expanded[root.tab + ":" + key]
     readonly property bool isFolder: root.tab === "folders"
+    // The row under the cursor (its strongest fill): status text is
+    // measured there, so it keeps one colour at rest and under the cursor.
+    readonly property color statusSurface: Qt.tint(FoamyPalette.background, fill)
     x: FoamyStyle.gapLarge
     width: rows.width - FoamyStyle.gapLarge * 2
     height: rowContent.implicitHeight + FoamyStyle.rowPadding * 2
     hasCursor: cursor.at(index + root.firstRowStop)
+    byKeys: cursor.byKeys
     onHovered: cursor.hover(index + root.firstRowStop)
     onClicked: root.toggleRow(key)
     Accessible.role: Accessible.ListItem
@@ -903,17 +905,19 @@ PanelKeyCatcher {
           Layout.alignment: Qt.AlignVCenter
           spacing: FoamyStyle.gapSmall
           FoamyIcon {
+            objectName: "rowStateIcon"
             anchors.verticalCenter: parent.verticalCenter
             width: Style.space(12)
             height: width
             name: root.statusIcon(String(rowItem.row.state || ""))
-            color: root.statusColor(String(rowItem.row.state || ""))
+            color: root.statusColor(String(rowItem.row.state || ""), rowItem.statusSurface)
           }
           Text {
+            objectName: "rowState"
             anchors.verticalCenter: parent.verticalCenter
             text: FoamyI18n.t(String(rowItem.row.state || ""))
             textFormat: Text.PlainText
-            color: root.statusColor(String(rowItem.row.state || ""))
+            color: root.statusColor(String(rowItem.row.state || ""), rowItem.statusSurface)
             font.family: FoamyStyle.fontFamily
             font.pixelSize: FoamyStyle.font.bodySmall
           }
@@ -951,11 +955,12 @@ PanelKeyCatcher {
             wrapMode: Text.WrapAnywhere
           }
           Label {
+            objectName: "rowDetail"
             visible: text !== ""
             width: parent.width
             text: String(rowItem.row.detail || "")
             wrapMode: Text.WrapAnywhere
-            color: rowItem.row.state === "Error" || rowItem.row.state === "Out of sync" || rowItem.row.state === "Conflicts" ? Commons.Color.urgent : FoamyPalette.secondaryText
+            color: rowItem.row.state === "Error" || rowItem.row.state === "Out of sync" || rowItem.row.state === "Conflicts" ? FoamyPalette.onSurface(FoamyPalette.error, rowItem.statusSurface) : FoamyPalette.secondaryText
             font.pixelSize: FoamyStyle.font.bodySmall
           }
           RowLayout {
@@ -1005,7 +1010,7 @@ PanelKeyCatcher {
               }
               Label {
                 text: FoamyI18n.t(String(related.modelData.state || ""))
-                color: root.statusColor(String(related.modelData.state || ""))
+                color: root.statusColor(String(related.modelData.state || ""), rowItem.statusSurface)
                 font.pixelSize: FoamyStyle.font.bodySmall
               }
             }

@@ -173,6 +173,8 @@ Item {
     }
     function clearFolderMutationMessage() {
     }
+    function clearFolderPreparationError() {
+    }
     function requestFolderIdSuggestion() {
     }
     function addFolder() {

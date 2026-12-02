@@ -36,10 +36,35 @@ rules a change must keep.
   endpoint (never on `/rest/noauth/health`, never across a cross-origin
   redirect). With TLS on, the GUI certificate stays pinned; `--insecure-tls`
   stays limited to an explicit HTTPS endpoint.
-- **Lifecycle**: only `systemctl --user show|start|stop <unit>` for the unit
-  the plugin authorizes on the command line (`--lifecycle-authorized`).
-  Test it with a fake `systemctl` on `PATH` (tests/core_harness.py); never
-  against the real user service.
+- **Lifecycle**: inspect only the `--lifecycle-authorized` user unit. Read
+  `LoadState`, `ActiveState`, `UnitFileState`, `FragmentPath`, `MainPID` and
+  `InvocationID` with `systemctl --user show` to identify its state and
+  recheck it after a match. Read the unit's `ExecStart`, `Environment`,
+  `EnvironmentFiles` and `UnsetEnvironment` with `busctl --user get-property`
+  to preserve argument boundaries and reject indirect directory settings.
+- For a running unit, pin its same-user `/proc/<MainPID>` directory, match
+  `exe` and `cmdline` to the installed executable and unit argv, then read
+  `environ` for the invocation ID and directory variables. Read at most
+  64 KiB per proc file plus one overflow byte. For a stopped unit's default
+  path, read the user manager's `Environment` over the bus and overlay the
+  unit's values. Run the matching `syncthing paths` with a cleared
+  environment containing only `HOME`, `XDG_CONFIG_HOME`, `XDG_STATE_HOME`,
+  `XDG_DATA_HOME`, `STCONFDIR`, `STHOMEDIR` and `STDATADIR` as applicable.
+  Keep environment contents out of diagnostics and deny control on uncertainty.
+- Verify the running daemon's default config with authenticated
+  `/rest/system/paths`. Use `/proc/locks` (512 KiB) to find up to 16
+  candidate owners. Inspect descriptors only in the pinned MainPID or its
+  same-user direct child with the same executable. Match the lock's device
+  and inode to `fd/<n>` and verify the owner's exclusive whole-file flock
+  in `fdinfo/<n>`. Bound each search to 4096 entries and eight 64 KiB
+  fdinfo reads. During a transport outage, recheck the verified invocation,
+  process start time, descriptor and pinned inode. Discard evidence on a
+  conflicting device, path, authorization failure or invalid response.
+- Confirm the matched running invocation after Start and an inspected
+  inactive state after Stop.
+- Run only `systemctl --user start|stop <unit>` for a matched, authorized
+  action. Test with the fake manager and owned process in
+  `tests/core_harness.py`; never act on the real user service.
 - Keep every bound (timeouts, output caps, list limits, string lengths) on
   purpose; no async runtime; same system tools with the same argv.
 - **Binaries come only from the plugin's build tool** (`kit/native/`), never by hand:
@@ -56,25 +81,28 @@ rules a change must keep.
 ## Tests
 
 Run `tests/validate.sh` (after `mise install`) before calling a change
-ready; `tests/validate.sh --ci` is what CI runs. It ends with
-`tests/suite.sh`, which runs these:
+ready; `tests/validate.sh --ci` is what CI runs. Besides the linters it runs
+`bash tests/kit-check.sh`, `$FOAMY_KIT/check.sh .` and
+`omarchy plugin validate .`, and it ends with `tests/suite.sh`, which runs
+these:
 
 ```sh
 export FOAMY_KIT=~/GitHub/Personal/foamy-kit   # or the foamy-kit checkout in use
 node --test tests/*.test.js tests/*.test.cjs
 python3 -I -m unittest discover -s tests -p 'test_*.py'
-FOAMY_HELPER='["bin/aarch64/foamy-syncthing-helper"]' python3 -I -m unittest discover -s tests -p 'test_*.py'
+# the aarch64 build (qemu binfmt), only the files that run the helper:
+for file in test_stream.py test_conflicts.py test_pick_folder.py; do
+  FOAMY_HELPER='["bin/aarch64/foamy-syncthing-helper"]' python3 -I -m unittest discover -s tests -p "$file"
+done
 python3 tests/runtime.py
 python3 "$FOAMY_KIT"/preview/i18n_runtime.py .
-bash tests/kit-check.sh
-$FOAMY_KIT/check.sh .
-omarchy plugin validate .
 ```
 
 `tests/test_stream.py` is the core's black-box contract (fake Syncthing,
-fake `systemctl`); `tests/test_conflicts.py` the scan's;
-`tests/test_install_script.py` the install script's (fake `omarchy`,
-`systemctl` and `uwsm-app`).
+fake `systemctl` and `busctl`); `tests/test_conflicts.py` the scan's;
+`tests/test_pick_folder.py` the folder chooser's (a private `dbus-daemon`,
+never the session bus); `tests/test_install_script.py` the install
+script's (fake `omarchy`, `systemctl` and `uwsm-app`).
 
 <!-- foamy-kit review: begin; managed by foamy-kit sync.sh, edit outside this block -->
 ## Code review
@@ -82,4 +110,8 @@ fake `systemctl`); `tests/test_conflicts.py` the scan's;
 Follow [REVIEW.md](REVIEW.md) when reviewing or preparing a change. It is the
 shared Foamy review standard, synced from foamy-kit. The rest of this file
 adds repository-specific rules.
+
+Before you add or change a test, read its section 6, "Test the behavior": a
+test must fail when something a user or another component relies on breaks,
+and you must have seen it fail.
 <!-- foamy-kit review: end -->

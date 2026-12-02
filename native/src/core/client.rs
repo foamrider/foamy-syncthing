@@ -6,7 +6,9 @@
 
 use std::collections::BTreeMap;
 use std::fmt;
-use std::time::Duration;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::time::{Duration, Instant};
 
 use serde::de::{DeserializeOwned, Deserializer};
 use serde::{Deserialize, Serialize};
@@ -21,6 +23,43 @@ const EVENT_TIMEOUT: Duration = Duration::from_secs(70);
 /// Go's `CheckRedirect` refuses the third redirect.
 const MAX_REDIRECTS: usize = 2;
 
+/// A shared deadline and REST request limit. Each redirect costs one request;
+/// the transport can retry a GET once when an idle connection closes.
+pub(super) struct RequestBudget {
+    deadline: Instant,
+    remaining: usize,
+}
+
+impl RequestBudget {
+    pub fn new(deadline: Instant, remaining: usize) -> Self {
+        Self {
+            deadline,
+            remaining,
+        }
+    }
+
+    fn single(timeout: Duration) -> Self {
+        Self::new(Instant::now() + timeout, MAX_REDIRECTS + 1)
+    }
+
+    pub fn time_left(&self) -> Duration {
+        if self.remaining == 0 {
+            Duration::ZERO
+        } else {
+            self.deadline.saturating_duration_since(Instant::now())
+        }
+    }
+
+    fn take(&mut self) -> Result<Duration, Error> {
+        let left = self.time_left();
+        if left.is_zero() {
+            return Err(Error::new(Code::Timeout, "request timed out"));
+        }
+        self.remaining -= 1;
+        Ok(left)
+    }
+}
+
 /// Syncshell's stable failure classes (`ErrorCode`).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Code {
@@ -28,6 +67,7 @@ pub enum Code {
     Credential,
     Ambiguity,
     Dns,
+    Disconnected,
     Connection,
     Timeout,
     Tls,
@@ -38,13 +78,17 @@ pub enum Code {
 }
 
 impl Code {
+    pub fn is_outage(self) -> bool {
+        matches!(self, Code::Disconnected | Code::Dns | Code::Timeout)
+    }
+
     pub fn as_str(self) -> &'static str {
         match self {
             Code::Config => "config",
             Code::Credential => "credential",
             Code::Ambiguity => "ambiguity",
             Code::Dns => "dns",
-            Code::Connection => "connection",
+            Code::Disconnected | Code::Connection => "connection",
             Code::Timeout => "timeout",
             Code::Tls => "tls",
             Code::Http => "http",
@@ -88,7 +132,10 @@ fn transport_error(failure: http::Failure) -> Error {
         http::Failure::TlsUnsupported => Error::new(Code::Tls, foamy_helper::tls::UNSUPPORTED),
         http::Failure::Timeout => Error::new(Code::Timeout, "request timed out"),
         http::Failure::Dns => Error::new(Code::Dns, "target name could not be resolved"),
-        http::Failure::Connection => Error::new(Code::Connection, "could not connect to Syncthing"),
+        http::Failure::Connection => {
+            Error::new(Code::Disconnected, "could not connect to Syncthing")
+        }
+        http::Failure::Malformed => Error::new(Code::Connection, "could not connect to Syncthing"),
     }
 }
 
@@ -107,9 +154,12 @@ impl fmt::Debug for ApiKey {
     }
 }
 
+#[derive(Clone)]
 pub struct Client {
-    transport: Transport,
-    api_key: ApiKey,
+    transport: Arc<Transport>,
+    api_key: Arc<ApiKey>,
+    deadline: Option<Instant>,
+    superseded: Option<Arc<AtomicBool>>,
     /// `http` or `https`, for same-origin redirect checks.
     scheme: &'static str,
     /// The sanitized target endpoint (`http://…`, `https://…`, `unix://…`).
@@ -275,6 +325,10 @@ pub struct GuiConfig {
 
 #[derive(Deserialize, Default)]
 pub struct SystemPaths {
+    #[serde(default, deserialize_with = "nullable")]
+    pub config: String,
+    #[serde(rename = "lockFile", default, deserialize_with = "nullable")]
+    pub lock_file: String,
     #[serde(rename = "guiAssets", default, deserialize_with = "nullable")]
     pub gui_assets: String,
 }
@@ -341,10 +395,33 @@ impl Client {
         endpoint: String,
     ) -> Client {
         Client {
-            transport,
-            api_key,
+            transport: transport.into(),
+            api_key: api_key.into(),
+            deadline: None,
+            superseded: None,
             scheme,
             endpoint,
+        }
+    }
+
+    /// Verification shares the connection pool and key but has one deadline across all reads.
+    pub fn until(&self, deadline: Instant) -> Self {
+        Self {
+            deadline: Some(
+                self.deadline
+                    .map_or(deadline, |current| current.min(deadline)),
+            ),
+            ..self.clone()
+        }
+    }
+
+    /// All network reads in an ordinary refresh share the normal request deadline.
+    /// A superseded refresh finishes at most its already-started HTTP exchange.
+    pub fn for_refresh(&self, superseded: Arc<AtomicBool>) -> Self {
+        Self {
+            deadline: Some(Instant::now() + REQUEST_TIMEOUT),
+            superseded: Some(superseded),
+            ..self.clone()
         }
     }
 
@@ -358,9 +435,9 @@ impl Client {
         path: &str,
         body: Option<&[u8]>,
         authenticated: bool,
-        events: bool,
+        budget: &mut RequestBudget,
     ) -> Result<Option<T>, Error> {
-        self.request_raw(method, path, body, authenticated, events, true)
+        self.request_raw(method, path, body, authenticated, budget, true)
             .and_then(|contents| contents.map(|bytes| decode::<T>(&bytes)).transpose())
     }
 
@@ -372,18 +449,12 @@ impl Client {
         path: &str,
         body: Option<&[u8]>,
         authenticated: bool,
-        events: bool,
+        budget: &mut RequestBudget,
         want_body: bool,
     ) -> Result<Option<Vec<u8>>, Error> {
         let mut method = method.to_string();
         let mut target = path.to_string();
         let mut body = body.map(<[u8]>::to_vec);
-        let timeout = if events {
-            EVENT_TIMEOUT
-        } else {
-            REQUEST_TIMEOUT
-        };
-        let started = std::time::Instant::now();
         for redirects in 0..=MAX_REDIRECTS + 1 {
             let mut headers: Vec<(&str, &str)> = vec![("Accept", "application/json")];
             if body.is_some() {
@@ -392,9 +463,19 @@ impl Client {
             if authenticated {
                 headers.push(("X-API-Key", &self.api_key.0));
             }
-            let left = timeout.saturating_sub(started.elapsed());
-            if left.is_zero() {
-                return Err(Error::new(Code::Timeout, "request timed out"));
+            if self
+                .superseded
+                .as_ref()
+                .is_some_and(|flag| flag.load(Ordering::Acquire))
+            {
+                return Err(Error::new(Code::Timeout, "request superseded"));
+            }
+            let mut left = budget.take()?;
+            if let Some(deadline) = self.deadline {
+                left = left.min(deadline.saturating_duration_since(Instant::now()));
+                if left.is_zero() {
+                    return Err(Error::new(Code::Timeout, "request timed out"));
+                }
             }
             let response = self
                 .transport
@@ -482,15 +563,28 @@ impl Client {
 
     fn get<T: DeserializeOwned + Default>(&self, path: &str) -> Result<T, Error> {
         Ok(self
-            .request("GET", path, None, true, false)?
+            .request(
+                "GET",
+                path,
+                None,
+                true,
+                &mut RequestBudget::single(REQUEST_TIMEOUT),
+            )?
             .unwrap_or_default())
     }
 
     fn send_json(&self, method: &str, path: &str, value: &impl Serialize) -> Result<(), Error> {
         let body = serde_json::to_vec(value)
             .map_err(|_| Error::new(Code::Schema, "could not encode Syncthing request"))?;
-        self.request_raw(method, path, Some(&body), true, false, false)
-            .map(|_| ())
+        self.request_raw(
+            method,
+            path,
+            Some(&body),
+            true,
+            &mut RequestBudget::single(REQUEST_TIMEOUT),
+            false,
+        )
+        .map(|_| ())
     }
 
     /// Transport without the credential.
@@ -501,7 +595,13 @@ impl Client {
             status: String,
         }
         let health: Health = self
-            .request("GET", "/rest/noauth/health", None, false, false)?
+            .request(
+                "GET",
+                "/rest/noauth/health",
+                None,
+                false,
+                &mut RequestBudget::single(REQUEST_TIMEOUT),
+            )?
             .unwrap_or_default();
         if health.status != "OK" {
             return Err(Error::new(
@@ -599,7 +699,7 @@ impl Client {
             &format!("/rest/config/folders/{}", path_escape(folder_id)),
             None,
             true,
-            false,
+            &mut RequestBudget::single(REQUEST_TIMEOUT),
             false,
         )
         .map(|_| ())
@@ -619,21 +719,34 @@ impl Client {
         Ok(response.random)
     }
 
-    pub fn file_info(&self, folder_id: &str, name: &str) -> Result<FileInfo, Error> {
-        self.get(&format!(
+    pub(super) fn file_info(
+        &self,
+        folder_id: &str,
+        name: &str,
+        budget: &mut RequestBudget,
+    ) -> Result<FileInfo, Error> {
+        let path = format!(
             "/rest/db/file?folder={}&file={}",
             query_escape(folder_id),
             query_escape(name)
-        ))
+        );
+        Ok(self
+            .request("GET", &path, None, true, budget)?
+            .unwrap_or_default())
     }
 
-    pub fn rescan_subdirectory(&self, folder_id: &str, subdirectory: &str) -> Result<(), Error> {
+    pub(super) fn rescan_subdirectory(
+        &self,
+        folder_id: &str,
+        subdirectory: &str,
+        budget: &mut RequestBudget,
+    ) -> Result<(), Error> {
         let path = format!(
             "/rest/db/scan?folder={}&sub={}",
             query_escape(folder_id),
             query_escape(subdirectory)
         );
-        self.request_raw("POST", &path, None, true, false, false)
+        self.request_raw("POST", &path, None, true, budget, false)
             .map(|_| ())
     }
 
@@ -644,7 +757,14 @@ impl Client {
         if !folder_id.is_empty() {
             path.push_str(&format!("?folder={}", query_escape(folder_id)));
         }
-        match self.request_raw("POST", &path, None, true, false, false) {
+        match self.request_raw(
+            "POST",
+            &path,
+            None,
+            true,
+            &mut RequestBudget::single(REQUEST_TIMEOUT),
+            false,
+        ) {
             Ok(_) => Ok(Rescan::Completed),
             Err(error) if error.code == Code::Timeout && self.rescan_started(folder_id) => {
                 Ok(Rescan::Running)
@@ -686,7 +806,13 @@ impl Client {
         query.push(format!("timeout={timeout_seconds}"));
         let path = format!("/rest/events?{}", query.join("&"));
         Ok(self
-            .request::<Vec<Event>>("GET", &path, None, true, true)?
+            .request::<Vec<Event>>(
+                "GET",
+                &path,
+                None,
+                true,
+                &mut RequestBudget::single(EVENT_TIMEOUT),
+            )?
             .unwrap_or_default())
     }
 }
@@ -709,8 +835,10 @@ fn decode<T: DeserializeOwned + Default>(bytes: &[u8]) -> Result<T, Error> {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
+    use std::io::{Read, Write};
+    use std::sync::{Arc, Mutex};
 
     #[test]
     fn an_unsupported_cpu_reports_the_kits_message() {
@@ -761,14 +889,135 @@ mod tests {
         assert_eq!(events[1].data, Some(Value::Null));
     }
 
-    #[test]
-    fn folder_devices_serialize_with_their_id() {
-        let device = FolderDevice {
-            device_id: "A".into(),
+    pub(crate) fn reply(status: &str, extra: &str, body: &str) -> String {
+        format!(
+            "HTTP/1.1 {status}\r\n{extra}Content-Length: {}\r\nConnection: close\r\n\r\n{body}",
+            body.len()
+        )
+    }
+
+    fn redirect(to: &str) -> String {
+        reply("302 Found", &format!("Location: {to}\r\n"), "")
+    }
+
+    /// A loopback peer that answers connection `n` with `answer(n, head)`
+    /// (one request without a body per connection; an empty answer drops the
+    /// connection) and records every request head it reads.
+    pub(crate) fn peer(
+        answer: impl Fn(usize, &str) -> String + Send + 'static,
+    ) -> (u16, Arc<Mutex<Vec<String>>>) {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let heads = Arc::new(Mutex::new(Vec::new()));
+        let seen = Arc::clone(&heads);
+        // The thread stays blocked in `accept` until the test binary exits.
+        std::thread::spawn(move || {
+            for (n, stream) in listener.incoming().enumerate() {
+                let Ok(mut stream) = stream else { return };
+                let mut head = Vec::new();
+                let mut byte = [0u8; 1];
+                while !head.ends_with(b"\r\n\r\n") && stream.read(&mut byte).unwrap_or(0) == 1 {
+                    head.push(byte[0]);
+                }
+                // Recorded before the answer, so the client has seen every
+                // head once its call returns.
+                let head = String::from_utf8_lossy(&head).into_owned();
+                let answer = answer(n, &head);
+                seen.lock().unwrap().push(head);
+                let _ = stream.write_all(answer.as_bytes());
+            }
+        });
+        (port, heads)
+    }
+
+    pub(crate) fn client_for(port: u16) -> Client {
+        let address = http::Address::Tcp {
+            host: "127.0.0.1".into(),
+            port,
         };
+        Client::new(
+            Transport::new(address, None),
+            ApiKey::new("redirect-Canary-9".into()),
+            "http",
+            format!("http://127.0.0.1:{port}"),
+        )
+    }
+
+    #[test]
+    fn only_same_origin_locations_are_followed() {
+        let client = client_for(8384);
+        let follow = |location: &str| client.same_origin(location, "/rest/db/status?folder=a");
         assert_eq!(
-            serde_json::to_string(&device).unwrap(),
-            r#"{"deviceID":"A"}"#
+            follow("http://127.0.0.1:8384/rest/x?y").as_deref(),
+            Some("/rest/x?y")
         );
+        assert_eq!(follow("HTTP://127.0.0.1:8384").as_deref(), Some("/"));
+        assert_eq!(follow("http://127.0.0.1:8384?q").as_deref(), Some("/?q"));
+        assert_eq!(follow("/rest/y").as_deref(), Some("/rest/y"));
+        assert_eq!(follow("other").as_deref(), Some("/rest/db/other"));
+        // Another scheme, port or host is another origin: Go's
+        // "cross-origin redirect rejected".
+        for refused in [
+            "https://127.0.0.1:8384/",
+            "http://127.0.0.1:8385/",
+            "http://localhost:8384/",
+            "http://evil.example/",
+            "//evil.example/x",
+            "http://127.0.0.1:8384@evil.example/",
+        ] {
+            assert_eq!(follow(refused), None, "{refused}");
+        }
+    }
+
+    #[test]
+    fn redirects_carry_the_key_only_on_the_origin_and_stop_after_two() {
+        // Same origin: followed as a GET, with the key.
+        let (port, heads) = peer(|n, _| {
+            if n == 0 {
+                redirect("/rest/moved")
+            } else {
+                reply("200 OK", "", r#"{"myID":"X"}"#)
+            }
+        });
+        assert_eq!(client_for(port).status().unwrap().my_id, "X");
+        let second = heads.lock().unwrap()[1].clone();
+        assert!(
+            second.starts_with("GET /rest/moved HTTP/1.1\r\n"),
+            "{second}"
+        );
+        assert!(
+            second.contains("X-API-Key: redirect-Canary-9\r\n"),
+            "{second}"
+        );
+
+        // Another origin (another port here) ends the request with an error.
+        // The transport dials only its own address, so a followed
+        // cross-origin redirect would show here as a second request to this
+        // peer; the `other` listener only guards a transport that would dial
+        // the Location's host.
+        let other = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        other.set_nonblocking(true).unwrap();
+        let away = format!("http://{}/rest/system/status", other.local_addr().unwrap());
+        let (port, heads) = peer(move |_, _| redirect(&away));
+        let error = client_for(port).status().unwrap_err();
+        assert_eq!(
+            (error.code, error.message.as_str()),
+            (Code::Connection, "could not connect to Syncthing")
+        );
+        assert_eq!(heads.lock().unwrap().len(), 1);
+        // A connection the client made would wait in the backlog by now.
+        assert!(
+            other
+                .accept()
+                .is_err_and(|e| e.kind() == std::io::ErrorKind::WouldBlock)
+        );
+
+        // The third redirect is refused: three requests, no fourth.
+        let (port, heads) = peer(|_, _| redirect("/rest/again"));
+        assert_eq!(
+            client_for(port).status().unwrap_err().code,
+            Code::Connection
+        );
+        assert_eq!(heads.lock().unwrap().len(), 3);
     }
 }

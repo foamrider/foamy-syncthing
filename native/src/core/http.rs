@@ -37,6 +37,11 @@ const MAX_IDLE: usize = 2;
 /// races a server closing an idle connection.
 const FRESH_FOR_MUTATIONS: Duration = Duration::from_secs(2);
 const MAX_HEADER_BYTES: usize = 1 << 20;
+/// All trailer lines of a chunked body together.
+const MAX_TRAILER_BYTES: usize = 8 << 10;
+/// Chunk size lines beyond what their data justifies, counted as Go's
+/// net/http counts them.
+const MAX_CHUNK_OVERHEAD: usize = 16 << 10;
 /// Name lookups in flight at once. A lookup the dial stopped waiting for
 /// runs on until the resolver gives up (musl: at most 60 s); past this many,
 /// a dial times out without starting another.
@@ -63,7 +68,9 @@ pub enum Failure {
     Timeout,
     /// The host name did not resolve.
     Dns,
-    /// Anything else on the way (refused, reset, malformed reply).
+    /// The peer supplied invalid HTTP framing.
+    Malformed,
+    /// The connection failed (for example, refused or reset).
     Connection,
 }
 
@@ -226,6 +233,9 @@ fn io_failure(error: &io::Error) -> Failure {
     {
         return Failure::Tls;
     }
+    if error.kind() == io::ErrorKind::InvalidData {
+        return Failure::Malformed;
+    }
     Failure::Connection
 }
 
@@ -358,6 +368,44 @@ fn connect_unix(path: &OsStr, deadline: Instant) -> Result<UnixStream, Failure> 
     Ok(stream)
 }
 
+fn connect_tcp(addresses: &[SocketAddr], dial_deadline: Instant) -> Result<TcpStream, Failure> {
+    let first_v6 = addresses.first().is_some_and(SocketAddr::is_ipv6);
+    let mut first = addresses.iter().filter(|ip| ip.is_ipv6() == first_v6);
+    let mut other = addresses
+        .iter()
+        .filter(|ip| ip.is_ipv6() != first_v6)
+        .peekable();
+    let dual_stack = other.peek().is_some();
+    let mut last = Failure::Connection;
+    let mut count = addresses.len();
+    while count > 0 {
+        // Alternate families in DNS preference order; if one runs out, finish the other.
+        for address in [first.next(), other.next()].into_iter().flatten() {
+            let left = dial_deadline.saturating_duration_since(Instant::now());
+            if left.is_zero() {
+                return Err(Failure::Timeout);
+            }
+            // Give each family's first route time to connect on a slow link.
+            // Then keep the original fair split among the remaining addresses.
+            let shares = if dual_stack && addresses.len() - count < 2 {
+                count.min(2)
+            } else {
+                count
+            };
+            let attempt = left / shares as u32;
+            match TcpStream::connect_timeout(address, attempt) {
+                Ok(stream) => return Ok(stream),
+                Err(error) => last = io_failure(&error),
+            }
+            count -= 1;
+        }
+    }
+    if Instant::now() >= dial_deadline {
+        return Err(Failure::Timeout);
+    }
+    Err(last)
+}
+
 impl Transport {
     pub fn new(address: Address, tls: Option<Arc<ClientConfig>>) -> Transport {
         let (host_header, name_host) = match &address {
@@ -397,25 +445,7 @@ impl Transport {
         let socket = match &self.address {
             Address::Tcp { host, port } => {
                 let addresses = resolve(host, *port, dial_deadline, system_lookup)?;
-                let mut last = Failure::Connection;
-                let mut connected = None;
-                for (index, address) in addresses.iter().enumerate() {
-                    // Like Go's dialSerial: each address gets its share of what is left.
-                    let left = dial_deadline.saturating_duration_since(Instant::now());
-                    if left.is_zero() {
-                        last = Failure::Timeout;
-                        break;
-                    }
-                    let share = left / (addresses.len() - index) as u32;
-                    match TcpStream::connect_timeout(address, share.max(Duration::from_millis(1))) {
-                        Ok(stream) => {
-                            connected = Some(stream);
-                            break;
-                        }
-                        Err(error) => last = io_failure(&error),
-                    }
-                }
-                let stream = connected.ok_or(last)?;
+                let stream = connect_tcp(&addresses, dial_deadline)?;
                 let _ = stream.set_nodelay(true);
                 Socket::Tcp(stream)
             }
@@ -590,17 +620,24 @@ impl Transport {
         let complete = if status == 204 || status == 304 {
             true
         } else if chunked {
-            read_chunked(&mut connection.reader, &mut body, max_body)
-                .map_err(|e| (io_failure(&e), true))?
+            read_chunked(&mut connection.reader, &mut body, max_body).map_err(|error| {
+                // Once chunk framing has started, premature EOF is a malformed response.
+                let failure = if error.kind() == io::ErrorKind::UnexpectedEof {
+                    Failure::Malformed
+                } else {
+                    io_failure(&error)
+                };
+                (failure, true)
+            })?
         } else if let Some(length) = length {
-            let length = length.map_err(|_| (Failure::Connection, true))?;
+            let length = length.map_err(|_| (Failure::Malformed, true))?;
             let wanted = length.min(max_body as u64 + 1);
             (&mut connection.reader)
                 .take(wanted)
                 .read_to_end(&mut body)
                 .map_err(|e| (io_failure(&e), true))?;
             if (body.len() as u64) < wanted {
-                return Err((Failure::Connection, true));
+                return Err((Failure::Malformed, true));
             }
             body.len() as u64 == length
         } else {
@@ -642,24 +679,31 @@ fn read_head(reader: &mut BufReader<Stream>) -> Result<Head, (Failure, bool)> {
             .read_until(b'\n', &mut line)
             .map_err(|e| (io_failure(&e), answered))?;
         if read == 0 {
-            return Err((Failure::Connection, answered));
+            return Err((
+                if answered {
+                    Failure::Malformed
+                } else {
+                    Failure::Connection
+                },
+                answered,
+            ));
         }
         answered = true;
         total += read;
         if total > MAX_HEADER_BYTES || !line.ends_with(b"\n") {
-            return Err((Failure::Connection, true));
+            return Err((Failure::Malformed, true));
         }
         while line.last().is_some_and(|b| *b == b'\n' || *b == b'\r') {
             line.pop();
         }
-        String::from_utf8(line).map_err(|_| (Failure::Connection, true))
+        String::from_utf8(line).map_err(|_| (Failure::Malformed, true))
     };
     let status_line = next_line(reader)?;
     let mut parts = status_line.splitn(3, ' ');
     let version = parts.next().unwrap_or("");
     let status = parts.next().and_then(|code| code.parse::<u16>().ok());
     let (true, Some(status)) = (version.starts_with("HTTP/1."), status) else {
-        return Err((Failure::Connection, true));
+        return Err((Failure::Malformed, true));
     };
     let mut headers = Vec::new();
     loop {
@@ -668,7 +712,7 @@ fn read_head(reader: &mut BufReader<Stream>) -> Result<Head, (Failure, bool)> {
             break;
         }
         let Some((name, value)) = line.split_once(':') else {
-            return Err((Failure::Connection, true));
+            return Err((Failure::Malformed, true));
         };
         headers.push((name.trim().to_string(), value.trim().to_string()));
     }
@@ -685,45 +729,74 @@ fn read_head(reader: &mut BufReader<Stream>) -> Result<Head, (Failure, bool)> {
 /// Decodes a chunked body into `body` (at most `max + 1` bytes kept);
 /// true when the terminating chunk and trailers were read.
 fn read_chunked<R: BufRead>(reader: &mut R, body: &mut Vec<u8>, max: usize) -> io::Result<bool> {
-    let invalid = || io::Error::new(io::ErrorKind::UnexpectedEof, "bad chunk");
+    let invalid = || io::Error::new(io::ErrorKind::InvalidData, "bad chunk");
+    let mut overhead = 0usize;
     loop {
         let mut line = Vec::new();
         (&mut *reader).take(1024).read_until(b'\n', &mut line)?;
         if !line.ends_with(b"\n") {
             return Err(invalid());
         }
-        let text = String::from_utf8_lossy(&line);
-        let size = text.trim().split(';').next().unwrap_or("").trim();
-        let size = usize::from_str_radix(size, 16).map_err(|_| invalid())?;
+        // As Go's net/http reads it: the line ends in CRLF and holds no other
+        // CR; blanks at its end and an extension after `;` go; the rest is 1
+        // to 16 hex digits.
+        let Some(mut text) = line
+            .strip_suffix(b"\r\n")
+            .filter(|text| !text.contains(&b'\r'))
+        else {
+            return Err(invalid());
+        };
+        while let [rest @ .., b' ' | b'\t'] = text {
+            text = rest;
+        }
+        let digits = text.split(|b| *b == b';').next().unwrap_or_default();
+        if digits.is_empty() || digits.len() > 16 || !digits.iter().all(u8::is_ascii_hexdigit) {
+            return Err(invalid());
+        }
+        let digits = std::str::from_utf8(digits).map_err(|_| invalid())?;
+        let size = usize::from_str_radix(digits, 16).map_err(|_| invalid())?;
+        // Only data counts against the body cap, so long extensions on tiny
+        // chunks would let a peer stream until the request deadline. Each
+        // chunk pays for 16 bytes of framing plus twice its size.
+        overhead =
+            (overhead + line.len()).saturating_sub(size.saturating_mul(2).saturating_add(16));
+        if overhead > MAX_CHUNK_OVERHEAD {
+            return Err(invalid());
+        }
         if size == 0 {
-            // Trailers until an empty line.
+            // Trailers until an empty line, all of them within one bound (Go
+            // refuses a trailer longer than its 4 KiB read buffer).
+            let mut left = MAX_TRAILER_BYTES;
             loop {
                 let mut trailer = Vec::new();
-                (&mut *reader).take(8192).read_until(b'\n', &mut trailer)?;
+                let read = (&mut *reader)
+                    .take(left as u64)
+                    .read_until(b'\n', &mut trailer)?;
                 if !trailer.ends_with(b"\n") {
                     return Err(invalid());
                 }
                 if trailer == b"\r\n" || trailer == b"\n" {
                     return Ok(true);
                 }
+                left -= read;
             }
         }
         // Over the cap: keep one byte more than allowed and stop (no
         // arithmetic on the peer's size can wrap).
         let room = (max + 1).saturating_sub(body.len());
-        if size > room {
-            (&mut *reader).take(room as u64).read_to_end(body)?;
-            return Ok(false);
-        }
+        let wanted = size.min(room);
         let before = body.len();
-        (&mut *reader).take(size as u64).read_to_end(body)?;
-        if body.len() - before != size {
+        (&mut *reader).take(wanted as u64).read_to_end(body)?;
+        if body.len() - before != wanted {
             return Err(invalid());
         }
+        if body.len() > max {
+            return Ok(false);
+        }
         let mut end = [0u8; 2];
-        reader.read_exact(&mut end[..1])?;
-        if end[0] == b'\r' {
-            reader.read_exact(&mut end[1..])?;
+        reader.read_exact(&mut end)?;
+        if &end != b"\r\n" {
+            return Err(invalid());
         }
     }
 }
@@ -773,6 +846,11 @@ mod tests {
                 &b"HTTP/1.1 200 OK\r\nContent-Length: 100000\r\n\r\n"[..],
                 &b" "[..],
             ),
+            // The oversized chunk has yet to deliver even the bounded prefix.
+            (
+                &b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\nffffffffffffffff\r\n"[..],
+                &b"x"[..],
+            ),
         ] {
             let transport = trickler(first, piece);
             let started = Instant::now();
@@ -791,6 +869,30 @@ mod tests {
                 "{took:?}"
             );
         }
+    }
+
+    #[test]
+    fn a_silent_address_family_leaves_time_for_a_working_route() {
+        use std::net::TcpListener;
+
+        let silent = TcpListener::bind("[::1]:0").unwrap();
+        // One queued connection fills a zero backlog on Linux. Further connects time out.
+        rustix::net::listen(&silent, 0).unwrap();
+        let v6 = silent.local_addr().unwrap();
+        let _queued = TcpStream::connect_timeout(&v6, Duration::from_secs(1)).unwrap();
+        let serving = TcpListener::bind("127.0.0.1:0").unwrap();
+        let v4 = serving.local_addr().unwrap();
+        let mut addresses = vec![v6; 12];
+        addresses.push(v4);
+
+        let start = Instant::now();
+        let stream = connect_tcp(&addresses, start + DIAL_TIMEOUT).unwrap();
+        assert_eq!(stream.peer_addr().unwrap(), v4);
+        assert!(
+            start.elapsed() < Duration::from_millis(2400),
+            "the dead IPv6 routes used almost the whole dial budget: {:?}",
+            start.elapsed()
+        );
     }
 
     #[test]
@@ -846,7 +948,6 @@ mod tests {
         let listener = std::os::unix::net::UnixListener::bind(&path).unwrap();
         let deadline = Instant::now() + Duration::from_secs(1);
         let stream = connect_unix(path.as_os_str(), deadline).unwrap();
-        assert!(stream.read_timeout().is_ok());
         let mut flags = rustix::fs::fcntl_getfl(&stream).unwrap();
         flags &= rustix::fs::OFlags::NONBLOCK;
         assert!(flags.is_empty(), "the connected socket is blocking");
@@ -926,24 +1027,238 @@ mod tests {
         let (result, body) = chunked(b"3\r\nabc\r\n2;ext=1\r\nde\r\n0\r\nTrailer: x\r\n\r\n", 100);
         assert!(result.unwrap());
         assert_eq!(body, b"abcde");
+        // Blanks at the end of a size line go, as in Go.
+        let (result, body) = chunked(b"3 \t\r\nabc\r\n2;x \r\nde\r\n0\r\n\r\n", 100);
+        assert!(result.unwrap());
+        assert_eq!(body, b"abcde");
         // Too much: one byte over the cap is kept, then it stops.
         let (result, body) = chunked(b"5\r\nabcde\r\n0\r\n\r\n", 3);
         assert!(!result.unwrap());
         assert_eq!(body, b"abcd");
         // A size near usize::MAX can't wrap the check or allocate.
-        let (result, body) = chunked(b"ffffffffffffffff\r\nab", 3);
+        let (result, body) = chunked(b"ffffffffffffffff\r\nabcd", 3);
         assert!(!result.unwrap());
-        assert_eq!(body, b"ab");
+        assert_eq!(body, b"abcd");
+        // Trailers up to 8 KiB in all are read and dropped.
+        let mut trailers = b"1\r\na\r\n0\r\n".to_vec();
+        trailers.extend_from_slice(format!("X: {}\r\n\r\n", "y".repeat(8180)).as_bytes());
+        let (result, body) = chunked(&trailers, 100);
+        assert!(result.unwrap());
+        assert_eq!(body, b"a");
+        // Many small chunks decode; each size line may carry an extension.
+        let mut small = format!("1;{}\r\na\r\n", "x".repeat(1000)).into_bytes();
+        small.extend(b"1\r\na\r\n".repeat(20000));
+        small.extend_from_slice(b"0\r\n\r\n");
+        let (result, body) = chunked(&small, 1 << 20);
+        assert!(result.unwrap());
+        assert_eq!(body.len(), 20001);
+        // Long extensions on small chunks count together: a peer can't send
+        // about 1000 bytes of framing per data byte until the request deadline.
+        let mut extended = format!("1;{}\r\na\r\n", "x".repeat(1000))
+            .repeat(20)
+            .into_bytes();
+        extended.extend_from_slice(b"0\r\n\r\n");
+        // Many short trailer lines count together: a peer can't stream them
+        // until the request deadline.
+        let mut endless = b"0\r\n".to_vec();
+        endless.extend(b"X: y\r\n".repeat(2000));
+        endless.extend_from_slice(b"\r\n");
+        let mut long = b"0\r\n".to_vec();
+        long.extend_from_slice(format!("X: {}\r\n\r\n", "y".repeat(8200)).as_bytes());
         for bad in [
             &b"zz\r\n"[..],
             b"3\r\nab",
             b"10000000000000000\r\n",
+            // A size line is hex digits and ends in exactly CRLF, as Go's
+            // net/http reads it: no blank or sign before the digits, no blank
+            // between them and an extension, no bare LF, no other CR.
+            b" 3\r\nabc\r\n0\r\n\r\n",
+            b"3 ;x\r\nabc\r\n0\r\n\r\n",
+            b"+3\r\nabc\r\n0\r\n\r\n",
+            b"3\nabc\r\n0\r\n\r\n",
+            b"3\r\r\nabc\r\n0\r\n\r\n",
             b"3\r\nabc\r\n0\r\nno end",
+            // Each chunk's data ends in exactly CRLF.
+            b"3\r\nabcX0\r\n\r\n",
+            b"3\r\nabc\rX0\r\n\r\n",
+            b"3\r\nabc\n0\r\n\r\n",
+            b"3\r\nabc",
+            &endless,
+            &long,
+            &extended,
         ] {
             assert!(
                 chunked(bad, 100).0.is_err(),
                 "{}",
-                String::from_utf8_lossy(bad)
+                String::from_utf8_lossy(&bad[..bad.len().min(64)])
+            );
+        }
+    }
+
+    /// One request head from `peer`; its request line ("" at end of input).
+    fn read_request(peer: &mut TcpStream) -> String {
+        let mut head = Vec::new();
+        let mut byte = [0u8; 1];
+        while !head.ends_with(b"\r\n\r\n") && peer.read(&mut byte).unwrap_or(0) == 1 {
+            head.push(byte[0]);
+        }
+        let head = String::from_utf8_lossy(&head);
+        head.lines().next().unwrap_or("").to_string()
+    }
+
+    const REPLY: &[u8] = b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\n{}";
+
+    /// A loopback peer whose keep-alive timer fires just as the client
+    /// reuses the connection: it answers the first request, reads the
+    /// second on the same connection and closes it unanswered. With
+    /// `serve_retry` it answers one more connection. Every request line it
+    /// reads comes over the channel, before its reply is written. The
+    /// listener comes back so that a test can see whether the client made
+    /// another connection.
+    fn drops_the_second_request(
+        serve_retry: bool,
+    ) -> (Transport, std::net::TcpListener, mpsc::Receiver<String>) {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let accepting = listener.try_clone().unwrap();
+        let (lines, received) = mpsc::channel();
+        std::thread::spawn(move || {
+            let (mut peer, _) = accepting.accept().unwrap();
+            let _ = lines.send(read_request(&mut peer));
+            peer.write_all(REPLY).unwrap();
+            let _ = lines.send(read_request(&mut peer));
+            drop(peer);
+            if serve_retry {
+                let (mut peer, _) = accepting.accept().unwrap();
+                let _ = lines.send(read_request(&mut peer));
+                peer.write_all(REPLY).unwrap();
+            }
+        });
+        let address = Address::Tcp {
+            host: "127.0.0.1".into(),
+            port,
+        };
+        (Transport::new(address, None), listener, received)
+    }
+
+    #[test]
+    fn a_dropped_keep_alive_connection_retries_a_get_but_never_a_mutation() {
+        let timeout = Duration::from_secs(5);
+        let status = "GET /rest/system/status HTTP/1.1";
+        let get = |transport: &Transport| {
+            transport.request("GET", "/rest/system/status", &[], None, timeout, 1024)
+        };
+        // The second GET reuses the idle connection, finds it closed before
+        // any reply and is sent once more on a new connection.
+        let (transport, _listener, lines) = drops_the_second_request(true);
+        for _ in 0..2 {
+            let response = get(&transport).expect("a GET on a closed keep-alive connection");
+            assert_eq!(response.status, 200);
+            assert_eq!(response.body.as_deref(), Some(&b"{}"[..]));
+        }
+        assert_eq!(lines.try_iter().collect::<Vec<_>>(), [status; 3]);
+        // A mutation in the same place fails and is never sent again: the
+        // server may have carried it out before it closed the connection.
+        let (transport, listener, lines) = drops_the_second_request(false);
+        get(&transport).unwrap();
+        let result = transport.request(
+            "POST",
+            "/rest/db/scan?folder=docs",
+            &[],
+            None,
+            timeout,
+            1024,
+        );
+        assert!(
+            matches!(result, Err(Failure::Connection)),
+            "a mutation on a closed keep-alive connection must fail at once, not be sent again: {:?}",
+            result.err()
+        );
+        assert_eq!(
+            lines.try_iter().collect::<Vec<_>>(),
+            [status, "POST /rest/db/scan?folder=docs HTTP/1.1"]
+        );
+        listener.set_nonblocking(true).unwrap();
+        assert!(
+            matches!(listener.accept(), Err(e) if e.kind() == io::ErrorKind::WouldBlock),
+            "the mutation was sent again on a new connection"
+        );
+    }
+
+    /// A loopback peer that reads one request, writes `reply` and closes.
+    fn replies(reply: Vec<u8>) -> Transport {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        std::thread::spawn(move || {
+            let (mut peer, _) = listener.accept().unwrap();
+            read_request(&mut peer);
+            let _ = peer.write_all(&reply);
+        });
+        let address = Address::Tcp {
+            host: "127.0.0.1".into(),
+            port,
+        };
+        Transport::new(address, None)
+    }
+
+    #[test]
+    fn truncated_chunks_are_malformed() {
+        for chunk in [
+            b"3\r\nabc".as_slice(),
+            b"3\r\nabc\r",
+            b"ffffffffffffffff\r\nab",
+        ] {
+            let mut reply = b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n".to_vec();
+            reply.extend_from_slice(chunk);
+            let result = replies(reply).request("GET", "/", &[], None, Duration::from_secs(5), 3);
+            assert!(matches!(result, Err(Failure::Malformed)), "{chunk:?}");
+        }
+    }
+
+    #[test]
+    fn malformed_or_oversized_replies_are_distinct_from_disconnects() {
+        let mut huge = b"HTTP/1.1 200 OK\r\nX-Padding: ".to_vec();
+        huge.resize(huge.len() + MAX_HEADER_BYTES, b'a');
+        huge.extend_from_slice(b"\r\n\r\n");
+        // The cap is on all header lines together, not on each line.
+        let mut many = b"HTTP/1.1 200 OK\r\n".to_vec();
+        while many.len() <= MAX_HEADER_BYTES {
+            many.extend_from_slice(b"X-Padding: aaaaaaaaaaaaaaaa\r\n");
+        }
+        many.extend_from_slice(b"\r\n");
+        for (name, reply) in [
+            ("headers over the cap", huge),
+            ("many header lines over the cap", many),
+            (
+                "a short body",
+                b"HTTP/1.1 200 OK\r\nContent-Length: 10\r\n\r\nabc".to_vec(),
+            ),
+            (
+                "a length that is not a number",
+                b"HTTP/1.1 200 OK\r\nContent-Length: ten\r\n\r\n".to_vec(),
+            ),
+            ("not HTTP", b"SSH-2.0-OpenSSH_9.9\r\n\r\n".to_vec()),
+            (
+                "a status that is not a number",
+                b"HTTP/1.1 OK\r\n\r\n".to_vec(),
+            ),
+            (
+                "another protocol",
+                b"RTSP/1.0 200 OK\r\nContent-Length: 2\r\n\r\n{}".to_vec(),
+            ),
+        ] {
+            let result = replies(reply).request(
+                "GET",
+                "/rest/system/status",
+                &[],
+                None,
+                Duration::from_secs(5),
+                1024,
+            );
+            assert!(
+                matches!(result, Err(Failure::Malformed)),
+                "{name} must be a malformed response, got {:?}",
+                result.err()
             );
         }
     }

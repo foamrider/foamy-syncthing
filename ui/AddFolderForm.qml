@@ -1,7 +1,6 @@
 pragma ComponentBehavior: Bound
 import QtQuick
 import QtQuick.Layouts
-import qs.Commons as Commons
 import "../kit"
 import "../models/PanelModel.js" as PanelModel
 
@@ -13,6 +12,8 @@ Column {
 
   property QtObject service: null
   property bool browsing: false
+  // Why the folder chooser could not give a path (the Panel owns it).
+  property string browseError: ""
   property var selectedDeviceIds: []
   property string pendingFolderValue: ""
   property bool idEdited: false
@@ -31,6 +32,10 @@ Column {
 
   spacing: FoamyStyle.sectionGap
 
+  function clearPreparationError(svc) {
+    if (svc)
+      svc.clearFolderPreparationError()
+  }
   function reset() {
     pathField.text = ""
     labelField.text = ""
@@ -46,6 +51,9 @@ Column {
   }
   function setPath(path) {
     pathField.text = path
+    // New text puts the caret at its start; after the chosen directory,
+    // typing extends the path and a long one shows its end.
+    pathField.cursorPosition = pathField.text.length
     if (labelField.text === "")
       labelField.text = PanelModel.pathLabel(path)
     Qt.callLater(focusPath)
@@ -88,6 +96,7 @@ Column {
     var pending = service && service.pendingFolders ? service.pendingFolders[id] || ({}) : ({})
     var offer = (pending.offeredBy || ({}))[deviceId] || ({})
     idEdited = true
+    clearPreparationError(service)
     idField.text = id
     labelField.text = String(offer.label || id)
     labelFromOffer = true
@@ -124,6 +133,11 @@ Column {
       }
     }
     function onFolderMutationErrorChanged() {
+      // The add's own failure comes after the operation stopped. A message
+      // from another caller while the add runs (a recheck that failed
+      // first) leaves it waiting for its own result.
+      if (root.busy)
+        return
       if (root.service.folderMutationError !== "")
         root.submitted = false
     }
@@ -193,6 +207,7 @@ Column {
       spacing: FoamyStyle.gap
       Field {
         id: pathField
+        objectName: "pathField"
         Layout.fillWidth: true
         Layout.minimumWidth: 0
         placeholderText: "~/Documents"
@@ -206,6 +221,15 @@ Column {
         foreground: FoamyPalette.secondaryText
         onClicked: root.browseRequested()
       }
+    }
+    // Under the path it failed to fill.
+    Hint {
+      objectName: "browseError"
+      visible: text !== ""
+      width: parent.width
+      text: root.browseError
+      color: FoamyPalette.onSurface(FoamyPalette.error)
+      Accessible.role: Accessible.AlertMessage
     }
     Label {
       width: parent.width
@@ -231,11 +255,15 @@ Column {
       spacing: FoamyStyle.gap
       Field {
         id: idField
+        objectName: "idField"
         Layout.fillWidth: true
         Layout.minimumWidth: 0
         placeholderText: root.service && root.service.folderPreparationBusy ? FoamyI18n.t("Generating…") : FoamyI18n.t("Folder identity")
         Accessible.name: FoamyI18n.t("Folder ID")
-        onTextEdited: root.idEdited = true
+        onTextEdited: {
+          root.idEdited = true
+          root.clearPreparationError(root.service)
+        }
         onAccepted: root.submit()
       }
       FoamyAction {
@@ -287,10 +315,11 @@ Column {
     width: parent.width
     spacing: FoamyStyle.gap
     Hint {
+      objectName: "formError"
       visible: text !== ""
       width: parent.width
       text: root.pasteError !== "" ? FoamyI18n.t(root.pasteError) : root.service ? root.service.folderPreparationError || root.service.folderMutationError : ""
-      color: Commons.Color.urgent
+      color: FoamyPalette.onSurface(FoamyPalette.error)
       Accessible.role: Accessible.AlertMessage
     }
     FoamyButton {

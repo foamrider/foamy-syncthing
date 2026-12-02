@@ -2,6 +2,7 @@ import QtQuick
 import Quickshell
 import Quickshell.Io
 import "../kit"
+import "../kit/FoamyPrefs.js" as Prefs
 
 QtObject {
   id: root
@@ -19,23 +20,32 @@ QtObject {
   property bool refreshing: false
   property bool packageActionRunning: false
   property string packageStatus: ""
-  property string packageError: ""
+  // A failed check stays until a check succeeds: a check asked for while one
+  // runs starts right after it, so clearing the failure when a check starts
+  // would erase it before the popup shows it. An install error goes when the
+  // next check starts; Install clears both.
+  readonly property string packageError: _installError || _checkError
+  property string _checkError: ""
+  property string _installError: ""
   property bool _operationSeen: false
   property bool _statusRefreshPending: false
   property string _statusOutput: ""
   property string _statusErrorOutput: ""
+  // Kills the running check's process group (Prefs.killGroupCommand); []
+  // while no check runs.
+  property var _groupKill: []
 
   signal statusApplied
 
   readonly property bool canInstall: state === "missing" && !refreshing && !packageActionRunning
 
   function updateStatus() {
-    if (statusProcess.running) {
+    if (refreshing) {
       _statusRefreshPending = true
       return
     }
     refreshing = true
-    packageError = ""
+    _installError = ""
     _statusOutput = ""
     _statusErrorOutput = ""
     statusProcess.running = true
@@ -46,12 +56,12 @@ QtObject {
     try {
       data = JSON.parse(String(text || ""))
     } catch (error) {
-      packageError = FoamyI18n.t("Could not read Syncthing installation status")
+      _checkError = FoamyI18n.t("Could not read Syncthing installation status")
       return
     }
     var nextState = String(data.state || "")
     if (["existing", "incomplete", "missing"].indexOf(nextState) < 0) {
-      packageError = FoamyI18n.t("Syncthing installation status is invalid")
+      _checkError = FoamyI18n.t("Syncthing installation status is invalid")
       return
     }
     state = nextState
@@ -78,7 +88,8 @@ QtObject {
     if (!canInstall)
       return
     packageActionRunning = true
-    packageError = ""
+    _checkError = ""
+    _installError = ""
     packageStatus = FoamyI18n.t("Complete installation in the Omarchy terminal")
     operationPollTimer.ticks = 0
     _operationSeen = false
@@ -105,7 +116,7 @@ QtObject {
         stop()
         root.packageActionRunning = false
         root.packageStatus = ""
-        root.packageError = FoamyI18n.t("The installation terminal did not start")
+        root._installError = FoamyI18n.t("The installation terminal did not start")
       }
     }
   }
@@ -116,8 +127,26 @@ QtObject {
     onTriggered: root.packageStatus = ""
   }
 
+  // Destroyed during a check (a shell reload): Quickshell kills only
+  // `timeout`, which leads the check's process group, so the check's bash
+  // and its children would run on without a deadline. Kill the group with
+  // a detached command, as this object is going.
+  Component.onDestruction: {
+    if (_groupKill.length === 0)
+      return
+    reaper.command = _groupKill
+    reaper.startDetached()
+  }
+
+  property Process reaper: Process {}
+
   property Process statusProcess: Process {
-    command: ["bash", root.helperPath, "status"]
+    // A check takes well under a second (its flatpak lookup is bounded at
+    // 3 s). One stuck on a filesystem would hold every later check, so
+    // `timeout` ends it with all its children and it exits non-zero.
+    command: ["timeout", "--kill-after=1s", "10s", "bash", root.helperPath, "status"]
+
+    onStarted: root._groupKill = Prefs.killGroupCommand(processId)
 
     stdout: StdioCollector {
       waitForEnd: true
@@ -130,16 +159,26 @@ QtObject {
     }
 
     onExited: function (exitCode) {
-      var rerun = root._statusRefreshPending
-      root.refreshing = false
-      if (exitCode === 0)
-        root.applyStatus(root._statusOutput)
-      else {
-        root.packageError = String(root._statusErrorOutput || FoamyI18n.t("Could not check Syncthing installation")).trim()
-      }
-      root._statusRefreshPending = false
-      if (rerun)
-        Qt.callLater(root.updateStatus)
+      root.finishStatus(exitCode)
     }
+    onRunningChanged: if (!running)
+      root.finishStatus(-1)
+  }
+
+  function finishStatus(exitCode) {
+    if (!refreshing)
+      return
+    _groupKill = []
+    var rerun = _statusRefreshPending
+    _statusRefreshPending = false
+    refreshing = false
+    if (exitCode === 0) {
+      _checkError = ""
+      applyStatus(_statusOutput)
+    } else {
+      _checkError = String(_statusErrorOutput || FoamyI18n.t("Could not check Syncthing installation")).trim()
+    }
+    if (rerun)
+      Qt.callLater(updateStatus)
   }
 }

@@ -80,7 +80,9 @@ QtObject {
   readonly property string installationBlocker: installationState === "incomplete" ? packageController.blockingPath : ""
   readonly property bool canInstall: !online && packageController.canInstall
   readonly property string packageStatus: packageController.packageStatus
-  readonly property string packageError: packageController.packageError
+  // Like installationState: the installation matters only while Syncthing
+  // is offline, so a check that failed before it came online says nothing.
+  readonly property string packageError: online ? "" : packageController.packageError
   readonly property bool serviceAvailable: lifecyclePresentation.available
   readonly property bool serviceActive: lifecycle.active === true
   property bool serviceActionRunning: false
@@ -95,6 +97,7 @@ QtObject {
   property bool folderPreparationBusy: false
   property string folderPreparationError: ""
   property string folderIdSuggestion: ""
+  property int folderPreparationGeneration: 0
 
   readonly property string syncActivityFolderId: String(currentActivity.folderId || "")
   readonly property string syncActivityAction: String(currentActivity.action || "")
@@ -207,6 +210,10 @@ QtObject {
 
   function finishFolderAction(contractAction, folderId, notice) {
     clearFolderAction()
+    // An operation refused while this one ran left its message; it is stale
+    // now. Any other message (a failed recheck) still holds.
+    if (folderMutationError === root.tr("Another folder operation is already running"))
+      folderMutationError = ""
     publishFolderNotice(notice)
   }
 
@@ -321,6 +328,7 @@ QtObject {
   }
 
   function addFolder(path, label, folderId, selectedDeviceIds, pendingDeviceId) {
+    clearFolderPreparationError()
     var shared = (selectedDeviceIds || []).slice()
     return runFolderAction("folder.add-existing", "add", folderId, {
       folderId: folderId,
@@ -335,10 +343,13 @@ QtObject {
   function requestFolderIdSuggestion() {
     if (!online || folderPreparationBusy)
       return
+    var generation = ++folderPreparationGeneration
     folderPreparationBusy = true
     folderPreparationError = ""
     folderIdSuggestion = ""
     var id = core.action("folder.suggest-id", {}, function (ok, data, error) {
+      if (generation !== root.folderPreparationGeneration)
+        return
       root.folderPreparationBusy = false
       if (ok)
         root.folderIdSuggestion = String(data && data.folderId || "")
@@ -349,6 +360,12 @@ QtObject {
       folderPreparationBusy = false
       folderPreparationError = root.tr("The native core is not ready")
     }
+  }
+
+  function clearFolderPreparationError() {
+    folderPreparationGeneration++
+    folderPreparationBusy = false
+    folderPreparationError = ""
   }
 
   function clearFolderMutationMessage() {
@@ -400,7 +417,7 @@ QtObject {
       return
     }
     var scanned = folders.filter(function (folder) {
-      return !!folder.path
+      return PanelModel.resolveFolderPath(folder.path, root.homePath) !== ""
     })
     scannedFolderKey = folderKey
     if (!scanned.length) {
@@ -459,10 +476,17 @@ QtObject {
     }
   }
 
-  onOnlineChanged: if (online)
+  onOnlineChanged: {
+    if (!online)
+      return
+    // A folder change refused because Syncthing was offline: its message
+    // is stale now that Syncthing is back.
+    if (folderMutationError === root.tr("Syncthing must be online to manage folders") || folderMutationError === root.tr("Syncthing must be online to unlink a folder"))
+      folderMutationError = ""
     Qt.callLater(function () {
       root.scanConflicts(true)
     })
+  }
   onFolderKeyChanged: Qt.callLater(scanConflicts)
   onWidgetSettingsChanged: {
     settingsReady = true

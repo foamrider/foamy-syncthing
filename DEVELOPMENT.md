@@ -35,9 +35,15 @@ Targets Omarchy 4.5, with runtime feature detection only.
 - Nothing polls for the UI while the popup is closed; the install probe runs
   only while Syncthing is offline; the conflict scan runs on folder-set
   changes and the 5-minute timer.
+- To confirm an external daemon after a verified worker exits, also check
+  the authorized monitor's pinned `task/<tid>/status` and `children` records.
+  Check at most 128 threads, with 8 KiB for each status and 32 bytes for
+  each child list. Check before and after the authenticated reply. A live
+  child, monitor activity, or an incomplete read leaves ownership unresolved.
 - Don't unlink a user's real folder to test removal: the tests exercise the
-  native pause/forget contract with mocks, `tests/fake-core.py` and the
-  fake Syncthing in `tests/fake_syncthing.py`.
+  native pause/forget contract with `tests/fake-core.py` (the service
+  scene of `tests/runtime.py`) and the fake Syncthing in
+  `tests/fake_syncthing.py`.
 
 ## Native helper
 
@@ -53,7 +59,7 @@ Rebuild (developers only; needs rustup with Rust 1.99.1, both musl targets,
 ```sh
 export CARGO_TARGET_DIR=~/.cache/foamy-native/foamy-syncthing   # never inside the plugin
 kit/native/build-native.sh . --test      # cargo fmt --check, clippy -D warnings, cargo test
-kit/native/build-native.sh .             # both arches into bin/<arch>/, writes native/native.pin
+kit/native/build-native.sh .             # both arches into bin/<arch>/, writes native/native.pin and THIRD_PARTY_NOTICES.md
 kit/native/build-native.sh . --verify    # clean rebuild, byte compare
 python3 -I -m unittest discover -s tests -p 'test_*.py'
 FOAMY_HELPER='["bin/aarch64/foamy-syncthing-helper"]' python3 -I -m unittest discover -s tests -p 'test_*.py'
@@ -61,10 +67,9 @@ bash tests/kit-check.sh
 ```
 
 Format only this crate (`cargo fmt -p foamy-syncthing-helper`, never
-`--all`). After a dependency change run `cargo update -p <crate>` in
-`native/` and regenerate `LICENSE-NATIVE-DEPENDENCIES` from the crates that
-link into the binaries (`cargo tree -e normal --target <triple>`, without
-proc macros).
+`--all`). After a dependency change run `cargo update -p <crate>`, then run
+`kit/native/build-native.sh .` so the binaries, `native/native.pin` and
+`THIRD_PARTY_NOTICES.md` are regenerated together.
 
 Porting an upstream Syncshell fix by hand:
 
@@ -81,9 +86,10 @@ Porting an upstream Syncshell fix by hand:
    for parsing or bounds, a cargo unit test; run the commands above.
 4. Against a throwaway Syncthing (`syncthing generate --home <tmp>` and
    `syncthing serve --home <tmp> --no-browser --gui-address=127.0.0.1:<port>`,
-   discovery, relays and NAT off, a fake `systemctl` on `PATH`), with TLS on
-   and off, compare the snapshots and action results with the previous
-   build. Never use your own Syncthing or its configuration.
+   discovery, relays and NAT off, a fake `systemctl` and `busctl` on
+   `PATH`), with TLS on and off, compare the snapshots and action results
+   with the previous build. Never use your own Syncthing or its
+   configuration.
 5. Rebuild, then update README "Native core", the CHANGELOG and, when the
    upstream license text changes, `LICENSE-SYNCSHELL`.
 

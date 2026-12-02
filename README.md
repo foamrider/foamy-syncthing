@@ -61,9 +61,10 @@ plugin's helper isn't available for this CPU." and nothing retries.
     or accepts an incoming share.
   - The device warning and the refresh intervals.
 
-Keyboard: arrows or `hjkl` move one cursor through the tabs, rows and header
-buttons (hovering moves the same cursor). Enter activates: it expands a row
-or selects a tab. `o` opens the folder under the cursor, `r` refreshes, `w`
+Keyboard: arrows or `hjkl` move one cursor through the tab row, rows and
+header buttons (hovering moves the same cursor); on the tab row, ←/→ move
+between Folders and Devices. Enter activates: it expands a row or opens the
+tab under the cursor. `o` opens the folder under the cursor, `r` refreshes, `w`
 opens the Web UI, `p` starts or stops syncing and `s` opens Settings. Esc
 closes (or leaves Settings), and Tab or Shift+Tab moves to the next bar panel.
 In Settings and Add folder, Tab walks the controls.
@@ -94,7 +95,7 @@ Settings save in place (`bar.shell.updateEntryInline`, else `omarchy bar set`).
   Syncthing 2.1.7 it used 0.2 s CPU and 2.2 MB RSS (2.9 MB with TLS); the
   Go core it replaced used 0.5 to 0.6 s and 14.5 to 17.4 MB.
 - The installation check (`scripts/syncthing-install.sh status`) runs only
-  while Syncthing is unreachable.
+  while Syncthing is unreachable, with a 10-second deadline.
 - The conflict scan walks the configured folders when the folder set
   changes, when Syncthing comes back online, and every 5 minutes, not on
   every sync event. It skips Syncthing's `.stversions` and `.stfolder`
@@ -121,14 +122,15 @@ are one static Rust program with three subcommands:
   `7318f1404e765f274df3d079e35d0ad32b5c1701` (v0.1.9), which this plugin
   bundled as a Go binary before. It speaks the same JSON-lines protocol (v2)
   over stdin/stdout, and for the same Syncthing replies it writes the same
-  bytes. It reads Syncthing's API key from Syncthing's own `config.xml` and
-  keeps it to itself: the key never reaches QML, process arguments, the
-  environment, logs, snapshots or errors, and it is sent only to the
-  selected Syncthing (never on the unauthenticated health check, never
-  across a redirect to another address). It runs the REST and event-stream
-  calls (loopback or a `unix://` GUI socket, with the GUI certificate
-  `https-cert.pem` pinned when TLS is on), the folder actions, and `systemctl --user start|stop` for
-  `syncthing.service` only.
+  bytes, except where the port fixes the Go core (listed in the crate
+  documentation, `native/src/main.rs`). It reads Syncthing's API key from
+  Syncthing's own `config.xml` and keeps it to itself: the key never reaches
+  QML, process arguments, the environment, logs, snapshots or errors, and it
+  is sent only to the selected Syncthing (never on the unauthenticated health
+  check, never across a redirect to another address). It runs the REST and
+  event-stream calls (loopback or a `unix://` GUI socket, with the GUI
+  certificate `https-cert.pem` pinned when TLS is on), the folder actions, and
+  `systemctl --user start|stop` for `syncthing.service` only.
 - `conflicts` is the conflict scan (see [Resource use](#resource-use)).
 - `pick-folder` opens the folder chooser for **Choose an existing directory**:
   one `org.freedesktop.portal.FileChooser` request on the session bus (no
@@ -154,7 +156,7 @@ multiply, AVX2, BMI2 and ADX on x86-64 (Intel Broadwell, AMD Zen or newer),
 or the crypto extensions on ARMv8 (a Raspberry Pi 5, not a Pi 4); without
 them plain HTTP still works, and with an HTTPS GUI the panel says HTTPS isn't
 supported on this CPU (in English, like the core's other connection errors).
-Third-party licenses: `LICENSE-NATIVE-DEPENDENCIES`.
+Third-party notices: [`THIRD_PARTY_NOTICES.md`](THIRD_PARTY_NOTICES.md).
 
 This port is ours to maintain: Syncshell's later releases are not picked
 up automatically (DEVELOPMENT.md explains how to carry a fix over).
@@ -180,20 +182,21 @@ tests/validate.sh                     # every check below, the linters and the n
 tests/validate.sh --ci                # what CI runs: no Quickshell, no Omarchy host
 ```
 
-`tests/validate.sh` runs the linters and formatters (findings that existed
-at adoption are in `tests/lint/`), `kit/native/build-native.sh . --test`
-and then `tests/suite.sh`, which runs the tests one by one:
+`tests/validate.sh` runs `bash tests/kit-check.sh` (kit files and the
+native pin), `omarchy-plugin-validate .`, the kit's design lint
+(`"$FOAMY_KIT"/check.sh .`, FOAMY_KIT: a foamy-kit checkout), the linters
+and formatters (findings that existed at adoption are in `tests/lint/`),
+`kit/native/build-native.sh . --test` and then `tests/suite.sh`, which runs
+the tests one by one:
 
 ```sh
 node --test tests/*.test.js tests/*.test.cjs
 python3 -I -m unittest discover -s tests -p 'test_*.py'
-FOAMY_HELPER='["bin/aarch64/foamy-syncthing-helper"]' \
-  python3 -I -m unittest discover -s tests -p 'test_*.py'   # the aarch64 build (qemu binfmt)
+for file in test_stream.py test_conflicts.py test_pick_folder.py; do   # the aarch64 build (qemu binfmt)
+  FOAMY_HELPER='["bin/aarch64/foamy-syncthing-helper"]' python3 -I -m unittest discover -s tests -p "$file"
+done
 python3 tests/runtime.py              # offscreen on 4.5 (needs foamy-kit)
 python3 "$FOAMY_KIT"/preview/i18n_runtime.py .   # live language switch (the kit's catalog check)
-bash tests/kit-check.sh               # kit files and the native pin
-"$FOAMY_KIT"/check.sh .               # the kit's design lint (FOAMY_KIT: a foamy-kit checkout)
-omarchy-plugin-validate .
 ```
 
 The offscreen tests run on Omarchy 4.5, the installed `/usr/share/omarchy/shell`
@@ -201,8 +204,8 @@ The offscreen tests run on Omarchy 4.5, the installed `/usr/share/omarchy/shell`
 
 The tests need Python 3 (development only). `tests/test_stream.py` runs the
 real core against a fake Syncthing (`tests/fake_syncthing.py`) and a fake
-`systemctl` on a `PATH` that holds nothing else; `FOAMY_HELPER` (a JSON argv
-prefix) selects another build, e.g.
+`systemctl` and `busctl` on a `PATH` that holds nothing else; `FOAMY_HELPER`
+(a JSON argv prefix) selects another build, e.g.
 `FOAMY_HELPER='["bin/aarch64/foamy-syncthing-helper"]'` through qemu
 binfmt. The runtime test uses `tests/fake-core.py` in place of the core.
 None of them touches your Syncthing, its service or your shell
@@ -282,9 +285,8 @@ Norwegian Bokmål; missing strings fall back to English).
 
 Plugin code is [MIT](LICENSE). The native core is a port of Syncshell's
 ([MIT](LICENSE-SYNCSHELL), © IlyaZar). The helper binaries also contain the
-Rust standard library, musl and the crates listed in
-[LICENSE-NATIVE-DEPENDENCIES](LICENSE-NATIVE-DEPENDENCIES) (MIT, MIT-0, ISC
-and BSD-3-Clause). Shared components in
+third-party crates and toolchain runtime code listed with their notices in
+[THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md). Shared components in
 `kit/` come from [foamy-kit](https://github.com/foamrider/foamy-kit) (MIT;
 Lucide icons ISC, `kit/LICENSE-LUCIDE`; parts adapted from Omarchy, MIT,
 `kit/LICENSE-OMARCHY` and `LICENSE-OMARCHY`).
