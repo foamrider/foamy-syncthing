@@ -780,6 +780,7 @@ impl VerifiedDaemon {
             info_left: 8,
         };
         let mut inspect = |owner, descriptor| {
+            let last = previous.filter(|last| last.owner == owner);
             if Instant::now() >= deadline {
                 return None;
             }
@@ -794,6 +795,10 @@ impl VerifiedDaemon {
                 return None;
             }
             let (parent, started) = process_identity(dir)?;
+            if last.is_some_and(|last| last.started != started) {
+                owner_changed();
+                return None;
+            }
             if owner != main_pid {
                 if parent != main_pid {
                     return None;
@@ -804,23 +809,25 @@ impl VerifiedDaemon {
                     return None;
                 }
             }
-            let descriptor = search.find(dir, owner, descriptor)?;
-            if process_identity(dir)? != (parent, started)
-                || !same_file(fs::symlink_metadata(path).ok()?)
-            {
+            let descriptor = search.find(dir, owner, descriptor, owner_changed)?;
+            if process_identity(dir)? != (parent, started) {
+                if last.is_some() {
+                    owner_changed();
+                }
+                return None;
+            }
+            if !lock_path_matches(path, &lock, previous.map(|_| owner_changed))? {
                 return None;
             }
             Some((owner, started, descriptor))
         };
-        let (owner, started, descriptor) = if paths.is_none() {
-            let last = previous?;
-            let current = inspect(last.owner, Some(last.descriptor))?;
-            if current.1 != last.started {
-                owner_changed();
-                return None;
-            }
-            current
+        // Check the known descriptor directly. The global list can stop nominating
+        // this owner after unlock, even while its fdinfo remains readable.
+        let known = previous.and_then(|last| inspect(last.owner, Some(last.descriptor)));
+        let (owner, started, descriptor) = if let Some(known) = known {
+            known
         } else {
+            paths?;
             let locks = read_limited_string(File::open("/proc/locks").ok()?, 512 << 10).ok()?;
             locks
                 .lines()
@@ -843,6 +850,21 @@ impl VerifiedDaemon {
             file,
         })
     }
+}
+
+/// A successful stat of a replacement contradicts the pinned lock. A failed
+/// read leaves no evidence of which file is there.
+fn lock_path_matches(
+    path: &str,
+    lock: &fs::Metadata,
+    owner_changed: Option<&dyn Fn()>,
+) -> Option<bool> {
+    let current = fs::symlink_metadata(path).ok()?;
+    let matches = (current.dev(), current.ino()) == (lock.dev(), lock.ino());
+    if !matches && let Some(changed) = owner_changed {
+        changed();
+    }
+    Some(matches)
 }
 
 fn process_identity(dir: &File) -> Option<(u32, u64)> {
@@ -871,7 +893,13 @@ struct DescriptorSearch<'a> {
 }
 
 impl DescriptorSearch<'_> {
-    fn find(&mut self, process: &File, owner: u32, previous: Option<u32>) -> Option<u32> {
+    fn find(
+        &mut self,
+        process: &File,
+        owner: u32,
+        previous: Option<u32>,
+        owner_changed: &dyn Fn(),
+    ) -> Option<u32> {
         let fds = openat(
             process,
             "fd",
@@ -880,9 +908,11 @@ impl DescriptorSearch<'_> {
         )
         .ok()?;
         if let Some(fd) = previous {
-            return self
-                .matches(process, &fds, owner, &fd.to_string())
-                .then_some(fd);
+            let matches = self.matches(process, &fds, owner, &fd.to_string())?;
+            if !matches {
+                owner_changed();
+            }
+            return matches.then_some(fd);
         }
         for entry in Dir::read_from(&fds).ok()? {
             if self.entries_left == 0 || Instant::now() >= self.deadline {
@@ -892,7 +922,7 @@ impl DescriptorSearch<'_> {
             let entry = entry.ok()?;
             let name = entry.file_name().to_str().ok()?;
             if let Ok(fd) = name.parse()
-                && self.matches(process, &fds, owner, name)
+                && self.matches(process, &fds, owner, name) == Some(true)
             {
                 return Some(fd);
             }
@@ -900,33 +930,41 @@ impl DescriptorSearch<'_> {
         None
     }
 
-    fn matches(&mut self, process: &File, fds: &rustix::fd::OwnedFd, owner: u32, fd: &str) -> bool {
-        let mount_of_selected_file = || {
+    /// Only a complete observation can contradict a previously verified descriptor.
+    fn matches(
+        &mut self,
+        process: &File,
+        fds: &rustix::fd::OwnedFd,
+        owner: u32,
+        fd: &str,
+    ) -> Option<bool> {
+        let identity = || {
             let wanted = StatxFlags::INO | StatxFlags::MNT_ID;
             let stat = statx(fds, fd, AtFlags::empty(), wanted).ok()?;
-            (StatxFlags::from_bits_retain(stat.stx_mask).contains(wanted)
-                && stat.stx_ino == self.lock.ino()
-                && rustix::fs::makedev(stat.stx_dev_major, stat.stx_dev_minor) == self.lock.dev())
-            .then_some(stat.stx_mnt_id)
+            StatxFlags::from_bits_retain(stat.stx_mask)
+                .contains(wanted)
+                .then_some((
+                    rustix::fs::makedev(stat.stx_dev_major, stat.stx_dev_minor),
+                    stat.stx_ino,
+                    stat.stx_mnt_id,
+                ))
         };
-        let Some(mount) = mount_of_selected_file() else {
-            return false;
-        };
-        if self.info_left == 0 {
-            return false;
+        let (dev, ino, mount) = identity()?;
+        if (dev, ino) != (self.lock.dev(), self.lock.ino()) {
+            return Some(false);
+        }
+        if self.info_left == 0 || Instant::now() >= self.deadline {
+            return None;
         }
         self.info_left -= 1;
-        let Ok(info) = openat(
+        let info = openat(
             process,
             format!("fdinfo/{fd}"),
             OFlags::RDONLY | OFlags::CLOEXEC,
             Mode::empty(),
-        ) else {
-            return false;
-        };
-        let Ok(info) = read_limited_string(File::from(info), MAX_SHOW_OUTPUT as u64) else {
-            return false;
-        };
+        )
+        .ok()?;
+        let info = read_limited_string(File::from(info), MAX_SHOW_OUTPUT as u64).ok()?;
         // All three fields come from the same kernel fdinfo snapshot. Recheck the
         // descriptor slot after the read so closing or reusing it invalidates the match.
         let number = |field| {
@@ -936,13 +974,15 @@ impl DescriptorSearch<'_> {
                 .parse::<u64>()
                 .ok()
         };
-        number("mnt_id:") == Some(mount)
-            && number("ino:") == Some(self.lock.ino())
-            && info
-                .lines()
-                .filter_map(|line| line.strip_prefix("lock:"))
-                .any(|line| flock_owner(line, self.lock.ino()) == Some(owner))
-            && mount_of_selected_file() == Some(mount)
+        Some(
+            number("mnt_id:")? == mount
+                && number("ino:")? == ino
+                && info
+                    .lines()
+                    .filter_map(|line| line.strip_prefix("lock:"))
+                    .any(|line| flock_owner(line, ino) == Some(owner))
+                && identity()? == (dev, ino, mount),
+        )
     }
 }
 
@@ -1131,10 +1171,47 @@ mod tests {
         let verified = probe(api, None).expect("MainPID holds the exclusive flock");
         assert!(probe(None, Some(&verified)).is_some());
 
+        // An inconclusive probe must preserve the evidence. A completed probe of
+        // the same descriptor after unlock must invalidate it, even before commit.
+        let revoked = std::cell::Cell::new(false);
+        let check = |authenticated, deadline| {
+            VerifiedDaemon::from_paths(
+                authenticated,
+                Some(&verified),
+                &main,
+                pid,
+                "invocation",
+                deadline,
+                &|| revoked.set(true),
+            )
+        };
+        assert!(check(None, Instant::now()).is_none());
+        assert!(!revoked.get());
+        original.unlock().unwrap();
+        for authenticated in [None, api] {
+            revoked.set(false);
+            assert!(check(authenticated, Instant::now() + SHOW_TIMEOUT).is_none());
+            assert!(
+                revoked.get(),
+                "a complete fdinfo read saw the lock released"
+            );
+        }
+        original.lock().unwrap();
+
         fs::rename(&path, dir.join("original")).unwrap();
         drop(original);
         let replacement = File::create_new(&path).unwrap();
         replacement.lock().unwrap();
+        revoked.set(false);
+        assert_eq!(
+            lock_path_matches(
+                &paths.lock_file,
+                &verified.file.metadata().unwrap(),
+                Some(&|| revoked.set(true))
+            ),
+            Some(false)
+        );
+        assert!(revoked.get(), "the final path check saw a replacement");
         assert!(
             probe(None, Some(&verified)).is_none(),
             "same owner replaced its lock inode"

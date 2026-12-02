@@ -15,7 +15,7 @@ from urllib.parse import parse_qs, quote, urlsplit
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 
 import fake_syncthing  # noqa: E402
-from core_harness import Core, PLUGIN_FLAGS, UNIT, finish_unit, silent_dns_prefix  # noqa: E402
+from core_harness import Core, PLUGIN_FLAGS, UNIT, finish_unit, fixture_flock, silent_dns_prefix  # noqa: E402
 from fake_syncthing import API_KEY, LOCAL_ID, OTHER_ID, PEER_ID  # noqa: E402
 
 SHOW = [
@@ -1148,10 +1148,10 @@ class LifecycleTests(CoreTest):
         self.assertEqual(core.calls().count(["systemctl", "--user", "stop", UNIT]), 1)
 
     def test_expired_probe_preserves_only_uncontradicted_evidence(self):
-        for case in ("preflight", "confirmation", "device", "unit", "inode"):
+        for case in ("preflight", "confirmation", "device", "unit", "inode", "unlocked"):
             with self.subTest(case=case):
                 core = self.core(start=False, flags=[*PLUGIN_FLAGS, "--probe-interval-seconds", "3600"])
-                if case == "inode":
+                if case in ("inode", "unlocked"):
                     core.set_systemctl({"ExecStart": ["/usr/bin/syncthing", "serve", "--home", str(core.config_dir)]})
                 core.start()
                 self.assertEqual(controls(core.ready()["state"]["lifecycle"]), MANAGED)
@@ -1176,6 +1176,8 @@ class LifecycleTests(CoreTest):
                 slow = dict(unit, show_delay=2.7)
                 lock = core.home / "syncthing.lock"
                 pinned = core.home / "original.lock"
+                if case == "unlocked":
+                    fixture_flock(core.unit_process, b"unlock")
                 if case == "inode":
                     lock.rename(pinned)
                     lock.touch()
@@ -1196,12 +1198,15 @@ class LifecycleTests(CoreTest):
                 core.syncthing.before_reply = None
                 if case == "inode":
                     pinned.replace(lock)
+                if case == "unlocked":
+                    fixture_flock(core.unit_process, b"lock")
+                if case in ("inode", "unlocked"):
                     core.syncthing.before_reply = lambda _handler, path: path == "/rest/system/status"
                 else:
                     core.syncthing.down = lambda: True
                 result = core.action("lifecycle.stop", "retry")
                 self.assertEqual(result["ok"], case in ("preflight", "confirmation"), result)
-                if case in ("device", "unit", "inode"):
+                if case in ("device", "unit", "inode", "unlocked"):
                     self.assertNotIn(["systemctl", "--user", "stop", UNIT], core.calls())
                     core.syncthing.overrides.clear()
                     core.syncthing.down = None

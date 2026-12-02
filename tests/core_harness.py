@@ -176,25 +176,34 @@ def fake_unit_process(directory, binary, state, defaults):
         "    with open(os.environ['FIXTURE_LOCK'], 'w') as lock:\n"
         "        fcntl.flock(lock, fcntl.LOCK_EX)\n"
         "        os.write(1, b'1')\n"
-        "        sys.stdin.buffer.read()\n"
+        "        for cmd in sys.stdin.buffer:\n"
+        "            fcntl.flock(lock, {b'unlock': fcntl.LOCK_UN, b'lock': fcntl.LOCK_EX}[cmd.strip()])\n"
+        "            os.write(1, b'1')\n"
         "else:\n"
         "    os.waitpid(child, 0)\n"
     )
     process = subprocess.Popen(
         argv, executable=binary, cwd=directory, env=environment, stdin=subprocess.PIPE, stdout=subprocess.PIPE
     )
-    with process.stdout:
-        if not select.select([process.stdout], [], [], 5)[0] or process.stdout.read(1) != b"1":
-            finish_unit(process)
-            raise RuntimeError("fixture daemon did not acquire its lock")
+    if not select.select([process.stdout], [], [], 5)[0] or process.stdout.read(1) != b"1":
+        finish_unit(process)
+        raise RuntimeError("fixture daemon did not acquire its lock")
     state["MainPID"] = process.pid
     return process
+
+
+def fixture_flock(process, command):
+    process.stdin.write(command + b"\n")
+    process.stdin.flush()
+    if not select.select([process.stdout], [], [], 5)[0] or process.stdout.read(1) != b"1":
+        raise RuntimeError("fixture daemon did not update its lock")
 
 
 def finish_unit(process):
     if process:
         process.stdin.close()
         process.wait(timeout=5)
+        process.stdout.close()
 
 
 # Runs argv[3:] in the user, mount and network namespace `unshare -rmn` made
