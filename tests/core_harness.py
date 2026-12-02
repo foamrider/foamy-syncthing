@@ -47,7 +47,7 @@ def helper_prefix():
 
 
 SYSTEMCTL = r"""#!/usr/bin/python3 -I
-import json, os, sys
+import json, os, sys, time
 args = sys.argv[1:]
 with open(os.environ["FAKE_CALLS"], "a") as log:
     log.write(json.dumps(["systemctl"] + args) + "\n")
@@ -57,6 +57,8 @@ with open(path) as source:
 if state.get("fail"):
     sys.exit(1)
 if args[:2] == ["--user", "show"]:
+    if "show_delay" in state:
+        time.sleep(state["show_delay"])
     # As systemd 262 prints them: only the properties asked for, ExecStart's
     # argv joined by spaces without the unit file's quotes (so the text can't
     # say where an argument with a space ends), and an Environment entry with
@@ -102,6 +104,8 @@ with open(os.environ["FAKE_SYSTEMCTL_STATE"]) as source:
     state = json.load(source)
 if state.get("busctl") == "hang":
     time.sleep(60)
+elif "bus_delay" in state:
+    time.sleep(state["bus_delay"])
 read = ["--user", "--json=short", "get-property", "org.freedesktop.systemd1",
         "/org/freedesktop/systemd1/unit/syncthing_2eservice", "org.freedesktop.systemd1.Service",
         "ExecStart", "Environment", "EnvironmentFiles", "UnsetEnvironment"]

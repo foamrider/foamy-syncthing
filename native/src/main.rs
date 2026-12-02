@@ -84,7 +84,8 @@
 //!   `unix://` URL's path percent-decoded like Go's `URL.Path`), no proxy;
 //!   3 s connect (a host name's lookup included; at most 8 lookups in
 //!   flight), 4 s TLS handshake, 8 s to the response headers,
-//!   15 s per request (70 s for the event long-poll), all absolute (a peer
+//!   15 s per request and across the network reads of a full refresh
+//!   (70 s for the event long-poll), all absolute (a peer
 //!   that trickles bytes can't stretch them), 8 MiB per response, two idle
 //!   keep-alive connections. With TLS on, the GUI certificate
 //!   `https-cert.pem` next to `config.xml` is pinned (exact certificate,

@@ -227,6 +227,13 @@ pub struct Definition {
     invocation: Invocation,
 }
 
+/// An authenticated mismatch also rules out control through explicit launch paths.
+#[derive(Clone, Copy, Eq, Ord, PartialEq, PartialOrd)]
+pub enum Revocation {
+    UnitChanged,
+    External,
+}
+
 #[derive(Clone, Default)]
 pub struct Observation {
     pub definition: Option<Definition>,
@@ -253,9 +260,29 @@ impl Observation {
         self.verified.is_some()
     }
 
-    pub fn distrust(&mut self) {
+    // A reported stop or replacement invalidates the old owner even if the
+    // next read expires. Only a fresh API response identifies another daemon.
+    fn unit_revocation(
+        &self,
+        properties: &BTreeMap<String, String>,
+        authenticated_now: bool,
+    ) -> Option<Revocation> {
+        let inactive = properties
+            .get("ActiveState")
+            .is_some_and(|v| matches!(v.as_str(), "inactive" | "failed"));
+        if inactive && authenticated_now {
+            return Some(Revocation::External);
+        }
+        let last = self.verified.as_ref()?;
+        let replaced = properties
+            .get("InvocationID")
+            .is_some_and(|id| !id.is_empty() && *id != last.invocation);
+        (inactive || replaced).then_some(Revocation::UnitChanged)
+    }
+
+    pub fn revoke(&mut self, why: Revocation) {
         self.definition = None;
-        self.external = true;
+        self.external |= matches!(why, Revocation::External);
         self.verified = None;
     }
 }
@@ -268,6 +295,7 @@ pub fn probe(
     paths: Option<(&SystemPaths, &str)>,
     observation: &mut Observation,
     deadline: Instant,
+    revoke: &dyn Fn(Revocation),
 ) -> Lifecycle {
     observation.definition = None;
     let mut state = Lifecycle {
@@ -284,6 +312,14 @@ pub fn probe(
         state.error = "could not inspect authorized user service".into();
         return state;
     };
+    let observe_unit = |properties: &BTreeMap<String, String>, observation: &mut Observation| {
+        let why = observation.unit_revocation(properties, paths.is_some());
+        if let Some(why) = why {
+            observation.revoke(why);
+            revoke(why);
+        }
+    };
+    observe_unit(&properties, observation);
     let get = |key: &str| properties.get(key).map(String::as_str).unwrap_or("");
     state.active_state = bounded(get("ActiveState"), 64);
     state.unit_file_state = bounded(get("UnitFileState"), 64);
@@ -337,6 +373,7 @@ pub fn probe(
                         pid,
                         get("InvocationID"),
                         deadline,
+                        &|| revoke(Revocation::UnitChanged),
                     );
                     // Without a verified daemon, only a valid explicit launch can identify
                     // the target during an outage. A default depends on files present at startup.
@@ -374,7 +411,10 @@ pub fn probe(
         // A restart or state transition during inspection invalidates the evidence.
         if let Some(matched) = matched
             && (!matched && !stopped
-                || show(&binding.unit, deadline).is_some_and(|after| after == properties))
+                || show(&binding.unit, deadline).is_some_and(|after| {
+                    observe_unit(&after, observation);
+                    after == properties
+                }))
         {
             state.target_match = matched;
             if matched || stopped {
@@ -697,6 +737,7 @@ impl VerifiedDaemon {
         main_pid: u32,
         invocation: &str,
         deadline: Instant,
+        owner_changed: &dyn Fn(),
     ) -> Option<Self> {
         let (path, device) = match paths {
             Some((paths, device)) => (&paths.lock_file, device),
@@ -718,11 +759,18 @@ impl VerifiedDaemon {
             .ok()?,
         );
         let lock = file.metadata().ok()?;
+        let same_file =
+            |other: fs::Metadata| (other.dev(), other.ino()) == (lock.dev(), lock.ino());
+        if let Some(last) = previous
+            && !same_file(last.file.metadata().ok()?)
+        {
+            owner_changed();
+            // Only authenticated paths can establish ownership of the new inode.
+            paths?;
+        }
         if !lock.is_file() || lock.uid() != rustix::process::getuid().as_raw() {
             return None;
         }
-        let same_file =
-            |other: fs::Metadata| (other.dev(), other.ino()) == (lock.dev(), lock.ino());
         // The global list only nominates owners. Its device number can differ from
         // st_dev on Btrfs. The authorized owner's descriptor must prove the actual file.
         let mut search = DescriptorSearch {
@@ -766,11 +814,12 @@ impl VerifiedDaemon {
         };
         let (owner, started, descriptor) = if paths.is_none() {
             let last = previous?;
-            if !same_file(last.file.metadata().ok()?) {
+            let current = inspect(last.owner, Some(last.descriptor))?;
+            if current.1 != last.started {
+                owner_changed();
                 return None;
             }
-            let current = inspect(last.owner, Some(last.descriptor))?;
-            (current.1 == last.started).then_some(current)?
+            current
         } else {
             let locks = read_limited_string(File::open("/proc/locks").ok()?, 512 << 10).ok()?;
             locks
@@ -779,6 +828,11 @@ impl VerifiedDaemon {
                 .take(16)
                 .find_map(|owner| inspect(owner, None))?
         };
+        if previous.is_some_and(|last| {
+            (last.owner, last.started, last.descriptor) != (owner, started, descriptor)
+        }) {
+            owner_changed();
+        }
         Some(Self {
             device: device.into(),
             invocation: invocation.into(),
@@ -1062,6 +1116,7 @@ mod tests {
                 pid,
                 "invocation",
                 Instant::now() + SHOW_TIMEOUT,
+                &|| {},
             )
         };
         let api = Some((&paths, "device"));

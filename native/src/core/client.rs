@@ -412,9 +412,11 @@ impl Client {
         }
     }
 
+    /// All network reads in an ordinary refresh share the normal request deadline.
     /// A superseded refresh finishes at most its already-started HTTP exchange.
-    pub fn while_current(&self, superseded: Arc<AtomicBool>) -> Self {
+    pub fn for_refresh(&self, superseded: Arc<AtomicBool>) -> Self {
         Self {
+            deadline: Some(Instant::now() + REQUEST_TIMEOUT),
             superseded: Some(superseded),
             ..self.clone()
         }

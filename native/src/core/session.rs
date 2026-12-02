@@ -2,13 +2,14 @@
 //! `internal/session/session.go` and `normalize.go`): refresh (hydration),
 //! revisioned publishing, live configuration and lifecycle probes.
 
+use std::cell::Cell;
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::{Duration, Instant};
 
 use super::client::{self, Client, Code};
-use super::systemd::{self, Binding};
+use super::systemd::{self, Binding, Revocation};
 use super::types::*;
 
 /// Live, nonsecret host intent (`configure`).
@@ -105,15 +106,21 @@ impl Session {
     pub fn refresh(&self) -> (Published, Option<client::Error>) {
         let _ordinary = lock(&self.ordinary_refresh);
         let (mut cache, superseded) = self.begin_refresh();
-        let client = self.client.while_current(superseded.clone());
-        let (snapshot, error) = self.hydrate(&mut cache, &client, None, Some(&superseded));
+        let client = self.client.for_refresh(superseded.clone());
+        let (snapshot, error) =
+            self.hydrate(&mut cache, &client, None, Some(&superseded), &|why| {
+                self.revoke_current(&superseded, why);
+            });
         let mut state = lock(&self.refresh);
         if superseded.load(Ordering::Acquire) {
             return (self.current(), error);
         }
         cache.observation.definition = None;
         state.cache = cache;
-        (self.publish(snapshot), error)
+        (
+            Self::publish_locked(&mut lock(&self.state), snapshot),
+            error,
+        )
     }
 
     fn begin_refresh(&self) -> (Hydration, Arc<AtomicBool>) {
@@ -137,26 +144,32 @@ impl Session {
     ) -> Option<(Published, Option<systemd::Definition>)> {
         // Reserve time for systemd and the lock check even if an HTTP response stalls.
         let now = Instant::now();
-        let client = self
-            .client
-            .until(now + deadline.saturating_duration_since(now) / 2);
-        let (snapshot, _) = self.hydrate(&mut state.cache, &client, Some(deadline), None);
-        let result = (
-            self.publish(snapshot),
-            state.cache.observation.definition.take(),
-        );
-        (Instant::now() < deadline).then_some(result)
+        if now >= deadline {
+            return None;
+        }
+        let client = self.client.until(now + (deadline - now) / 2);
+        let mut cache = state.cache.clone();
+        // Only conclusive negative evidence survives an expired verification.
+        let revoked = Cell::new(None);
+        let (snapshot, _) = self.hydrate(&mut cache, &client, Some(deadline), None, &|why| {
+            revoked.set(revoked.get().max(Some(why)));
+        });
+        let mut published = lock(&self.state);
+        if Instant::now() >= deadline {
+            if let Some(why) = revoked.get() {
+                state.cache.observation.revoke(why);
+            }
+            return None;
+        }
+        let definition = cache.observation.definition.take();
+        state.cache = cache;
+        Some((Self::publish_locked(&mut published, snapshot), definition))
     }
 
-    /// Negative evidence takes effect before the next potentially blocking read.
-    /// A superseded response cannot revoke the new owner's evidence.
-    fn distrust(&self, observation: &mut systemd::Observation, superseded: Option<&AtomicBool>) {
-        observation.distrust();
-        if let Some(flag) = superseded {
-            let mut state = lock(&self.refresh);
-            if !flag.load(Ordering::Acquire) {
-                state.cache.observation.distrust();
-            }
+    fn revoke_current(&self, superseded: &AtomicBool, why: Revocation) {
+        let mut state = lock(&self.refresh);
+        if !superseded.load(Ordering::Acquire) {
+            state.cache.observation.revoke(why);
         }
     }
 
@@ -166,6 +179,7 @@ impl Session {
         client: &Client,
         deadline: Option<Instant>,
         superseded: Option<&AtomicBool>,
+        revoke: &dyn Fn(Revocation),
     ) -> (Snapshot, Option<client::Error>) {
         let observation = &mut cache.observation;
         let previous = self.current().state;
@@ -195,8 +209,12 @@ impl Session {
             if superseded.is_some_and(|flag| flag.load(Ordering::Acquire)) {
                 Lifecycle::default()
             } else {
-                self.probe_lifecycle(observation, online, paths, deadline)
+                self.probe_lifecycle(observation, online, paths, deadline, revoke)
             }
+        };
+        let distrust = |observation: &mut systemd::Observation| {
+            observation.revoke(Revocation::External);
+            revoke(Revocation::External);
         };
         let failed = |mut snapshot: Snapshot,
                       observation: &mut systemd::Observation,
@@ -204,7 +222,7 @@ impl Session {
             snapshot.connection.phase = "error".into();
             snapshot.connection.error = Some(public_error(&error));
             if !error.code.is_outage() {
-                self.distrust(observation, superseded);
+                distrust(observation);
             }
             let local = probe(observation, false, None);
             // Once health answered, control through an outage requires the previously
@@ -214,7 +232,6 @@ impl Session {
             {
                 local
             } else {
-                observation.distrust();
                 external(local)
             };
             (snapshot, Some(error))
@@ -243,32 +260,22 @@ impl Session {
             );
         }
         if observation.conflicts_with_device(&status.my_id) {
-            self.distrust(observation, superseded);
+            distrust(observation);
         }
-        let hydrated = Self::load_authenticated(client, &status, &mut cache.version);
-        if let Err(error) = &hydrated
-            && !error.code.is_outage()
-        {
-            return failed(snapshot, observation, error.clone());
-        }
+        let hydrated = match Self::load_authenticated(client, &status, &mut cache.version) {
+            Ok(hydrated) => hydrated,
+            Err(error) => return failed(snapshot, observation, error),
+        };
         // Read the running paths and recheck the unit last, immediately before an action.
         let paths = match client.system_paths() {
             Ok(paths) => paths,
             Err(error) => return failed(snapshot, observation, error),
         };
         if observation.conflicts_with_paths(&paths, &self.target) {
-            self.distrust(observation, superseded);
+            distrust(observation);
         }
         snapshot.lifecycle = probe(observation, true, Some((&paths, &status.my_id)));
         observation.external = snapshot.lifecycle.classification == "external";
-        let hydrated = match hydrated {
-            Ok(hydrated) => hydrated,
-            Err(error) => {
-                snapshot.connection.phase = "error".into();
-                snapshot.connection.error = Some(public_error(&error));
-                return (snapshot, Some(error));
-            }
-        };
         snapshot.counts = normalized_counts(
             &hydrated.devices,
             &hydrated.folders,
@@ -365,6 +372,7 @@ impl Session {
         online: bool,
         paths: Option<(&client::SystemPaths, &str)>,
         deadline: Option<Instant>,
+        revoke: &dyn Fn(Revocation),
     ) -> Lifecycle {
         let state = systemd::probe(
             &self.binding,
@@ -373,6 +381,7 @@ impl Session {
             paths,
             observation,
             deadline.unwrap_or_else(|| Instant::now() + Duration::from_secs(15)),
+            revoke,
         );
         if !online && observation.external {
             external_keep_match(state)
@@ -389,12 +398,20 @@ impl Session {
         if current.revision == 0 {
             return current;
         }
-        let state = self.probe_lifecycle(
+        let mut state = self.probe_lifecycle(
             &mut cache.observation,
             current.state.connection.online,
             None,
             None,
+            &|why| self.revoke_current(&superseded, why),
         );
+        // A local-only poll cannot resolve the partial API response.
+        if current.state.connection.healthy
+            && !current.state.connection.online
+            && !cache.observation.has_verified_daemon()
+        {
+            state = external(state);
+        }
         let mut refresh = lock(&self.refresh);
         if superseded.load(Ordering::Acquire) {
             return self.current();
@@ -409,8 +426,7 @@ impl Session {
         published.clone()
     }
 
-    pub fn publish(&self, snapshot: Snapshot) -> Published {
-        let mut published = lock(&self.state);
+    fn publish_locked(published: &mut Published, snapshot: Snapshot) -> Published {
         if published.revision == 0 || published.state != snapshot {
             published.revision += 1;
             published.state = snapshot;

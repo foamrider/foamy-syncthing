@@ -1112,6 +1112,146 @@ class LifecycleTests(CoreTest):
         core.request("shutdown", "3")
         core.finish()
 
+    def test_unverified_outage_allows_a_later_offline_start(self):
+        core = self.core(start=False)
+        core.syncthing.before_reply = lambda _handler, path: path == "/rest/system/status"
+        core.start()
+        self.assertEqual(controls(core.ready()["state"]["lifecycle"]), EXTERNAL)
+        core.set_systemctl({"ActiveState": "inactive"})
+        core.syncthing.before_reply = None
+        core.syncthing.down = lambda: core.systemctl_state()["ActiveState"] == "inactive"
+        result = core.action("lifecycle.start", "offline-start")
+        self.assertTrue(result["ok"], result)
+        self.assertEqual(controls(core.latest_state()["lifecycle"]), MANAGED)
+
+    def test_failed_hydration_cannot_establish_the_first_owner(self):
+        core = self.core(start=False)
+        core.syncthing.before_reply = lambda _handler, path: path == "/rest/config/devices"
+        core.start()
+        state = core.ready()["state"]
+        self.assertEqual(state["connection"]["error"]["code"], "connection")
+        self.assertFalse(state["lifecycle"]["canControl"])
+        self.assertNotIn("/rest/system/paths", [r["path"] for r in core.syncthing.requests])
+        core.syncthing.down = lambda: True
+        self.assertFalse(core.action("lifecycle.stop", "offline")["ok"])
+        self.assertNotIn(["systemctl", "--user", "stop", UNIT], core.calls())
+
+    def test_expired_confirmation_keeps_the_last_observed_transition(self):
+        core = self.core(systemctl={"after_action": {"ActiveState": "deactivating"}})
+        self.assertEqual(controls(core.ready()["state"]["lifecycle"]), MANAGED)
+        core.syncthing.down = lambda: core.systemctl_state()["ActiveState"] == "deactivating"
+        result = core.action("lifecycle.stop", "stuck", timeout=14)
+        self.assertEqual(result.get("error", {}).get("code"), "lifecycle_timeout", result)
+        lifecycle = core.latest_state()["lifecycle"]
+        self.assertEqual(lifecycle.get("activeState"), "deactivating", lifecycle)
+        self.assertTrue(lifecycle["available"])
+        self.assertEqual(core.calls().count(["systemctl", "--user", "stop", UNIT]), 1)
+
+    def test_expired_probe_preserves_only_uncontradicted_evidence(self):
+        for case in ("preflight", "confirmation", "device", "unit", "inode"):
+            with self.subTest(case=case):
+                core = self.core(start=False, flags=[*PLUGIN_FLAGS, "--probe-interval-seconds", "3600"])
+                if case == "inode":
+                    core.set_systemctl({"ExecStart": ["/usr/bin/syncthing", "serve", "--home", str(core.config_dir)]})
+                core.start()
+                self.assertEqual(controls(core.ready()["state"]["lifecycle"]), MANAGED)
+                if case == "device":
+                    core.syncthing.overrides[("GET", "/rest/system/status")] = (200, {"myID": OTHER_ID})
+                release = threading.Event()
+                self.addCleanup(release.set)
+
+                def stall(handler, path, release=release, core=core):
+                    if path != "/rest/system/paths" or not core.systemctl_state().get("show_delay"):
+                        return False
+                    handler.send_response(200)
+                    handler.send_header("Content-Length", "100")
+                    handler.end_headers()
+                    release.wait(15)
+                    return True
+
+                core.syncthing.before_reply = stall
+                # Keep the real invocation. HTTP uses its five seconds, then the
+                # final show (or the unit read after conflicting evidence) expires.
+                unit = core.systemctl_state()
+                slow = dict(unit, show_delay=2.7)
+                lock = core.home / "syncthing.lock"
+                pinned = core.home / "original.lock"
+                if case == "inode":
+                    lock.rename(pinned)
+                    lock.touch()
+                if case in ("device", "unit"):
+                    slow["busctl"] = "hang"
+                if case == "confirmation":
+                    slow = dict(unit, after_action=slow)
+                if case == "unit":
+                    slow["InvocationID"] = "e" * 32
+                core.systemctl_path.write_text(json.dumps(slow))
+                result = core.action("lifecycle.stop", "expired", timeout=14)
+                self.assertEqual(result.get("error", {}).get("code"), "lifecycle_timeout", result)
+                stop = ["systemctl", "--user", "stop", UNIT]
+                self.assertEqual(core.calls().count(stop), int(case == "confirmation"))
+                self.assertTrue(core.latest_state()["connection"]["online"], "expired hydration was published")
+                release.set()
+                core.systemctl_path.write_text(json.dumps(unit))
+                core.syncthing.before_reply = None
+                if case == "inode":
+                    pinned.replace(lock)
+                    core.syncthing.before_reply = lambda _handler, path: path == "/rest/system/status"
+                else:
+                    core.syncthing.down = lambda: True
+                result = core.action("lifecycle.stop", "retry")
+                self.assertEqual(result["ok"], case in ("preflight", "confirmation"), result)
+                if case in ("device", "unit", "inode"):
+                    self.assertNotIn(["systemctl", "--user", "stop", UNIT], core.calls())
+                    core.syncthing.overrides.clear()
+                    core.syncthing.down = None
+                    core.syncthing.before_reply = None
+                    core.request("refresh", "reauthenticated")
+                    self.assertEqual(controls(core.latest_state()["lifecycle"]), MANAGED)
+                core.request("shutdown", "done")
+                core.finish()
+
+    def test_expired_probe_cannot_undo_auth_or_path_revocation(self):
+        for changed in ("authorization", "lock-path"):
+            with self.subTest(changed=changed):
+                core = self.core(start=False, flags=[*PLUGIN_FLAGS, "--probe-interval-seconds", "3600"])
+                core.set_systemctl({"ExecStart": ["/usr/bin/syncthing", "serve", "--home", str(core.config_dir)]})
+                core.start()
+                self.assertEqual(controls(core.ready()["state"]["lifecycle"]), MANAGED)
+                unit = core.systemctl_state()
+                core.systemctl_path.write_text(json.dumps(dict(unit, show_delay=2.5, bus_delay=2.5)))
+                # A complete REST reply contradicts the old proof. Both user-manager
+                # reads succeed, but the confirming show exceeds the remaining time.
+                if changed == "authorization":
+                    reply = (403, b"denied")
+                else:
+                    moved = core.home / "moved" / "syncthing.lock"
+                    moved.parent.mkdir()
+                    moved.hardlink_to(core.home / "syncthing.lock")
+                    reply = (200, dict(core.syncthing.state["paths"], lockFile=str(moved)))
+                core.syncthing.overrides[("GET", "/rest/system/paths")] = reply
+
+                def slow_paths(_handler, path):
+                    if path == "/rest/system/paths":
+                        time.sleep(3.5)
+                    return False
+
+                core.syncthing.before_reply = slow_paths
+                result = core.action("lifecycle.stop", "expired", timeout=14)
+                self.assertEqual(result.get("error", {}).get("code"), "lifecycle_timeout", result)
+                core.systemctl_path.write_text(json.dumps(unit))
+                core.syncthing.before_reply = None
+                core.syncthing.down = lambda: True
+                retry = core.action("lifecycle.stop", "offline")
+                self.assertEqual(retry.get("error", {}).get("code"), "lifecycle_forbidden", retry)
+                self.assertNotIn(["systemctl", "--user", "stop", UNIT], core.calls())
+                core.syncthing.overrides.clear()
+                core.syncthing.down = None
+                self.assertTrue(core.request("refresh", "verified")["ok"])
+                self.assertEqual(controls(core.latest_state()["lifecycle"]), MANAGED)
+                core.request("shutdown", "done")
+                core.finish()
+
     def test_mid_refresh_disconnect_requires_the_verified_lock_owner(self):
         for endpoint in ("/rest/system/status", "/rest/system/paths", "/rest/config/devices"):
             with self.subTest(endpoint=endpoint):
@@ -1527,6 +1667,26 @@ class DeadlineTests(CoreTest):
                 self.assertLess(core.arrived - snapshot_at, 1.5)
                 self.assertEqual(core.finish(), 0)
                 self.assert_secret_free(core)
+
+    def test_ordinary_hydration_shares_one_network_deadline(self):
+        core = self.core(start=False)
+        release = threading.Event()
+        self.addCleanup(release.set)
+
+        def slow_reads(_handler, path):
+            if path in ("/rest/noauth/health", "/rest/system/status", "/rest/config/devices"):
+                release.wait(6)
+            return False
+
+        core.syncthing.before_reply = slow_reads
+        core.start()
+        state = core.ready(timeout=REQUEST_BOUND + 8)["state"]
+        self.assertEqual(state["connection"].get("error"), TIMEOUT)
+        self.assert_bound(core.arrived - core.started, REQUEST_BOUND, "initial hydration")
+        self.assertNotIn("/rest/system/paths", [r["path"] for r in core.syncthing.requests])
+        release.set()
+        self.assertTrue(core.request("refresh", "retry")["ok"])
+        self.assertEqual(controls(core.latest_state()["lifecycle"]), MANAGED)
 
     def test_a_silent_dns_server_ends_at_the_dial_bound(self):
         # The lookup of a host name counts against the dial bound: a DNS
