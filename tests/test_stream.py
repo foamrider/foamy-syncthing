@@ -1265,30 +1265,41 @@ class LifecycleTests(CoreTest):
         self.assertTrue(core.action("lifecycle.start", "restart")["ok"])
         self.assertEqual(core.calls().count(["systemctl", "--user", "start", UNIT]), 1)
 
-    def test_expired_inspection_does_not_keep_a_zombie_owner(self):
-        core = self.core(flags=[*PLUGIN_FLAGS, "--probe-interval-seconds", "3600"])
-        self.assertEqual(controls(core.ready()["state"]["lifecycle"]), MANAGED)
-        unit = core.systemctl_state()
-        fixture_worker(core.unit_process, b"exit")
-        core.systemctl_path.write_text(json.dumps(dict(unit, after_show={"show_delay": 60})))
-        result = core.action("lifecycle.stop", "expired")
-        self.assertEqual(result.get("error", {}).get("code"), "lifecycle_timeout", result)
-        self.assertNotIn(["systemctl", "--user", "stop", UNIT], core.calls())
+    def test_expired_inspection_discards_an_exited_lock_owner(self):
+        for remove_lock, reaped in ((False, False), (True, False), (True, True)):
+            with self.subTest(remove_lock=remove_lock, reaped=reaped):
+                core = self.core(flags=[*PLUGIN_FLAGS, "--probe-interval-seconds", "3600"])
+                self.assertEqual(controls(core.ready()["state"]["lifecycle"]), MANAGED)
+                unit = core.systemctl_state()
+                if remove_lock:
+                    fixture_worker(core.unit_process, b"unlock")
+                    (core.home / "syncthing.lock").unlink()
+                    core.syncthing.down = lambda: True
+                fixture_worker(core.unit_process, b"exit")
+                if reaped:
+                    fixture_worker(core.unit_process, b"reap")
+                core.systemctl_path.write_text(json.dumps(dict(unit, after_show={"show_delay": 60})))
+                result = core.action("lifecycle.stop", "expired")
+                self.assertEqual(result.get("error", {}).get("code"), "lifecycle_timeout", result)
+                self.assertNotIn(["systemctl", "--user", "stop", UNIT], core.calls())
 
-        # A different device reports status, then disconnects before it reports its
-        # lock. The departed worker can no longer identify this as a conflict.
-        core.systemctl_path.write_text(json.dumps(unit))
-        core.syncthing.overrides[("GET", "/rest/system/status")] = (200, {"myID": OTHER_ID})
-        core.syncthing.before_reply = lambda _handler, path: path == "/rest/system/paths"
-        result = core.request("refresh", "disconnect")
-        self.assertEqual(result.get("error", {}).get("code"), "connection", result)
-        core.syncthing.overrides.clear()
-        core.syncthing.before_reply = None
-        core.set_systemctl({"ActiveState": "inactive"})
-        core.syncthing.down = lambda: core.systemctl_state()["ActiveState"] == "inactive"
-        result = core.action("lifecycle.start", "restart")
-        self.assertTrue(result["ok"], result)
-        self.assertEqual(core.calls().count(["systemctl", "--user", "start", UNIT]), 1)
+                # A different device reports status, then disconnects before it reports its
+                # lock. The departed worker can no longer identify this as a conflict.
+                core.systemctl_path.write_text(json.dumps(unit))
+                core.syncthing.down = None
+                core.syncthing.overrides[("GET", "/rest/system/status")] = (200, {"myID": OTHER_ID})
+                core.syncthing.before_reply = lambda _handler, path: path == "/rest/system/paths"
+                result = core.request("refresh", "disconnect")
+                self.assertEqual(result.get("error", {}).get("code"), "connection", result)
+                core.syncthing.overrides.clear()
+                core.syncthing.before_reply = None
+                core.set_systemctl({"ActiveState": "inactive"})
+                core.syncthing.down = lambda c=core: c.systemctl_state()["ActiveState"] == "inactive"
+                result = core.action("lifecycle.start", "restart")
+                self.assertTrue(result["ok"], result)
+                self.assertEqual(core.calls().count(["systemctl", "--user", "start", UNIT]), 1)
+                core.request("shutdown", "done")
+                core.finish()
 
     def test_stopped_external_daemon_survives_an_unreadable_unit_definition(self):
         core = self.core(systemctl={"ActiveState": "inactive", "busctl": "fail"})

@@ -6,6 +6,6 @@ crate native
 binary foamy-syncthing-helper
 toolchain 1.99.1
 kit 0.17.1
-source 1703b0ae1ffe6c7b1304139be722f6ce5602144dea75de3cd69b70e75df1fa22
-a6765a4f99ca82ee01e80193c63981cffb6c1ee6a178ee456424760dc3888b25  bin/aarch64/foamy-syncthing-helper
-b3204521ac6f389917eb0db1f86876bbc1530fa728001b415fdcc35c12a998c0  bin/x86_64/foamy-syncthing-helper
+source 2dcc4ee0496ab5d79cb55236b8b1b76ef45930d6492933c41fbae11aebc8e60b
+fc68b65de6520c9e588f729b83050bfed2867387351954bbae86092debf19954  bin/aarch64/foamy-syncthing-helper
+c92ba685b28039ea1d42c5dce6a12ee41aa12ea7c5d2eae01909df319a5d01a3  bin/x86_64/foamy-syncthing-helper

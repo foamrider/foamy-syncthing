@@ -511,11 +511,17 @@ pub fn probe(
                     }
                     if changed.get() {
                         observation.revoke(Revocation::UnitChanged);
-                    } else if identity.is_none() && observation.has_verified_daemon() {
-                        outside = None;
-                        // The previous owner remains a candidate for the next probe.
-                        // This probe still needs a fresh descriptor match to grant control.
-                        inspection.failed(InspectionFailure::Unavailable);
+                    } else if identity.is_none()
+                        && let Some(last) = &observation.verified
+                    {
+                        // Shutdown can remove the lock before this probe can inspect its owner.
+                        // A missing path alone says nothing about whether the process exited.
+                        if process_exited(last.owner, last.started, inspection.deadline) {
+                            invalidate(observation, Revocation::UnitChanged);
+                        } else {
+                            outside = None;
+                            inspection.failed(InspectionFailure::Unavailable);
+                        }
                         return None;
                     }
                     // Without a verified daemon, only a valid explicit launch can identify
@@ -910,15 +916,20 @@ struct FormerWorker {
 
 impl FormerWorker {
     fn exited(&self, main_pid: u32, invocation: &str, deadline: Instant) -> bool {
-        if main_pid != self.main_pid || invocation != self.invocation || Instant::now() >= deadline
-        {
-            return false;
-        }
-        match same_user_process(self.pid) {
-            Ok(Some(task)) => task.started != self.started,
-            Ok(None) => true,
-            Err(error) => disappeared(&error),
-        }
+        main_pid == self.main_pid
+            && invocation == self.invocation
+            && process_exited(self.pid, self.started, deadline)
+    }
+}
+
+fn process_exited(pid: u32, started: u64, deadline: Instant) -> bool {
+    if Instant::now() >= deadline {
+        return false;
+    }
+    match same_user_process(pid) {
+        Ok(Some(task)) => task.started != started,
+        Ok(None) => true,
+        Err(error) => disappeared(&error),
     }
 }
 
