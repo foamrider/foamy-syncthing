@@ -35,6 +35,11 @@ Targets Omarchy 4.5, with runtime feature detection only.
 - Nothing polls for the UI while the popup is closed; the install probe runs
   only while Syncthing is offline; the conflict scan runs on folder-set
   changes and the 5-minute timer.
+- To confirm an external daemon after a verified worker exits, also check
+  the authorized monitor's pinned `task/<tid>/status` and `children` records.
+  Check at most 128 threads, with 8 KiB for each status and 32 bytes for
+  each child list. Check before and after the authenticated reply. A live
+  child, monitor activity, or an incomplete read leaves ownership unresolved.
 - Don't unlink a user's real folder to test removal: the tests exercise the
   native pause/forget contract with `tests/fake-core.py` (the service
   scene of `tests/runtime.py`) and the fake Syncthing in

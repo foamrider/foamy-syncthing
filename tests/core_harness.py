@@ -162,10 +162,10 @@ print("Configuration file:\n\t" + path + "\n")
 """
 
 
-# Only the direct child owns the lock. waitid lets tests observe its exit both
+# In monitor mode only the direct child owns the lock. waitid lets tests observe its exit both
 # before and after the monitor reaps it, while the advertised MainPID stays live.
 SERVE = r"""
-import fcntl, os, sys
+import fcntl, os, sys, threading
 
 def worker():
     with open(os.environ['FIXTURE_LOCK'], 'w') as lock:
@@ -178,21 +178,27 @@ def worker():
             os.write(1, b'1')
     return 0
 
-while True:
-    child = os.fork()
-    if not child:
-        os._exit(worker())
-    if not os.waitid(os.P_PID, child, os.WEXITED | os.WNOWAIT).si_status:
-        os.waitpid(child, 0)
-        break
-    os.write(1, b'1')
-    cmd = sys.stdin.buffer.readline()
-    os.waitpid(child, 0)
-    if cmd == b'reap\n':
+def monitor():
+    while True:
+        child = os.posix_spawn('/usr/bin/python3', ['/usr/bin/python3', 'serve', 'fixture-worker'], os.environ)
+        if not os.waitid(os.P_PID, child, os.WEXITED | os.WNOWAIT).si_status:
+            os.waitpid(child, 0)
+            return
         os.write(1, b'1')
         cmd = sys.stdin.buffer.readline()
-    if cmd != b'restart\n':
-        break
+        os.waitpid(child, 0)
+        if cmd == b'reap\n':
+            os.write(1, b'1')
+            cmd = sys.stdin.buffer.readline()
+        if cmd != b'restart\n':
+            return
+
+if sys.argv[1:] == ['fixture-worker'] or '--no-restart' in sys.argv or os.environ.get('STNORESTART') == '1':
+    sys.exit(worker())
+# Linux lists a child under the thread that spawned it, which need not be MainPID.
+thread = threading.Thread(target=monitor)
+thread.start()
+thread.join()
 """
 
 
@@ -361,8 +367,8 @@ class Core:
             "ActiveState": "active",
             "UnitFileState": "enabled",
             "FragmentPath": "/usr/lib/systemd/user/syncthing.service",
-            "ExecStart": ["/usr/bin/syncthing", "serve", "--no-browser", "--no-restart"],
-            "Environment": ["STNORESTART=1"],
+            "ExecStart": ["/usr/bin/syncthing", "serve", "--no-browser"],
+            "Environment": [],
         }
         state.update(overrides)
         finish_unit(self.unit_process)

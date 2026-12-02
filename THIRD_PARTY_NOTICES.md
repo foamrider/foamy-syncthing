@@ -12,9 +12,9 @@ How the lists are made:
 
 ## `foamy-syncthing-helper`
 
-- `bin/aarch64/foamy-syncthing-helper`: sha256 `fc68b65de6520c9e588f729b83050bfed2867387351954bbae86092debf19954`
-- `bin/x86_64/foamy-syncthing-helper`: sha256 `c92ba685b28039ea1d42c5dce6a12ee41aa12ea7c5d2eae01909df319a5d01a3`
-- `native/native.pin`: source `2dcc4ee0496ab5d79cb55236b8b1b76ef45930d6492933c41fbae11aebc8e60b`, toolchain 1.99.1
+- `bin/aarch64/foamy-syncthing-helper`: sha256 `9fa953514da4881e59d8a8c55c81a1b58410657845682d5c678748d61b560697`
+- `bin/x86_64/foamy-syncthing-helper`: sha256 `8f3fbefdfa33e7e883e766894c579d75e01c79d936293a7799e69d1fd384ffe3`
+- `native/native.pin`: source `e661ad0b84b19061d3240d5beaebedc963523cacee3e2835623838077f609e4f`, toolchain 1.99.1
 
 ### Crates linked into `foamy-syncthing-helper`
 
