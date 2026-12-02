@@ -24,7 +24,7 @@ use std::path::Path;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-use super::client::SystemPaths;
+use super::client::{Client, SystemPaths};
 use foamy_helper::child::Bounded;
 use foamy_helper::io::{read_limited, read_limited_string};
 use rustix::fs::{AtFlags, Dir, Mode, OFlags, StatxFlags, open, openat, statat, statx};
@@ -292,17 +292,10 @@ impl Observation {
 
     // A reported stop or replacement invalidates the old owner even if the
     // next read expires. Only a fresh API response identifies another daemon.
-    fn unit_revocation(
-        &self,
-        properties: &BTreeMap<String, String>,
-        authenticated_now: bool,
-    ) -> Option<Revocation> {
+    fn unit_revocation(&self, properties: &BTreeMap<String, String>) -> Option<Revocation> {
         let inactive = properties
             .get("ActiveState")
             .is_some_and(|v| matches!(v.as_str(), "inactive" | "failed"));
-        if inactive && authenticated_now {
-            return Some(Revocation::External);
-        }
         let last = self.verified.as_ref()?;
         let replaced = properties
             .get("InvocationID")
@@ -317,16 +310,23 @@ impl Observation {
     }
 }
 
+pub struct AuthenticatedDaemon<'a> {
+    pub paths: &'a SystemPaths,
+    pub device: &'a str,
+    pub client: &'a Client,
+}
+
 /// Observes the unit after the API state is known.
 pub fn probe(
     binding: &Binding,
     target: &Target,
     api_online: bool,
-    paths: Option<(&SystemPaths, &str)>,
+    authenticated: Option<AuthenticatedDaemon<'_>>,
     observation: &mut Observation,
     inspection: &Inspection,
     revoke: &dyn Fn(Revocation),
 ) -> Lifecycle {
+    let paths = authenticated.as_ref().map(|api| (api.paths, api.device));
     observation.definition = None;
     let mut state = Lifecycle {
         kind: "systemd-user".into(),
@@ -346,7 +346,7 @@ pub fn probe(
         observation.revoke(why);
         revoke(why);
     };
-    if let Some(why) = observation.unit_revocation(&properties, paths.is_some()) {
+    if let Some(why) = observation.unit_revocation(&properties) {
         invalidate(observation, why);
     }
     let get = |key: &str| properties.get(key).map(String::as_str).unwrap_or("");
@@ -410,6 +410,11 @@ pub fn probe(
                     );
                     if changed.get() {
                         observation.revoke(Revocation::UnitChanged);
+                    } else if identity.is_none() && observation.has_verified_daemon() {
+                        // The previous owner remains a candidate for the next probe.
+                        // This probe still needs a fresh descriptor match to grant control.
+                        inspection.failed(InspectionFailure::Unavailable);
+                        return None;
                     }
                     // Without a verified daemon, only a valid explicit launch can identify
                     // the target during an outage. A default depends on files present at startup.
@@ -444,6 +449,18 @@ pub fn probe(
                 }
             },
         );
+        // The earlier API reply may have come from this daemon just before it
+        // stopped. Establish overlap with an authenticated reply between unit reads.
+        let mut answered_while_stopped = false;
+        if stopped && let Some(api) = &authenticated {
+            match api.client.status() {
+                Ok(_) => answered_while_stopped = true,
+                Err(error) if !error.code.is_outage() => {
+                    invalidate(observation, Revocation::External)
+                }
+                Err(_) => (),
+            }
+        }
         // A changing snapshot cannot confirm an action. Only a change to the
         // unit or its owner invalidates the evidence used by the next probe.
         if let Some(matched) = matched
@@ -460,16 +477,18 @@ pub fn probe(
                             })
                         });
                     if let Some(why) = observation
-                        .unit_revocation(&after, paths.is_some())
+                        .unit_revocation(&after)
                         .or(replaced.then_some(Revocation::UnitChanged))
                     {
                         invalidate(observation, why);
-                    } else {
-                        inspection.failed(InspectionFailure::Unavailable);
                     }
+                    inspection.failed(InspectionFailure::Unavailable);
                     false
                 }))
         {
+            if answered_while_stopped {
+                invalidate(observation, Revocation::External);
+            }
             state.target_match = matched;
             if matched || stopped {
                 observation.definition = definition;
@@ -483,8 +502,8 @@ pub fn probe(
     } else {
         observation.verified = None;
     }
-    if paths.is_some() && inspection.failure.get().is_none() {
-        observation.external = !state.active || !state.target_match;
+    if paths.is_some() && state.active && inspection.failure.get().is_none() {
+        observation.external = !state.target_match;
     }
     if api_online && (!state.active || !state.target_match) {
         state.classification = "external".into();
@@ -828,6 +847,9 @@ impl VerifiedDaemon {
             paths?;
         }
         if !lock.is_file() || lock.uid() != rustix::process::getuid().as_raw() {
+            if previous.is_some() {
+                owner_changed();
+            }
             return None;
         }
         // The global list only nominates owners. Its device number can differ from
@@ -850,20 +872,27 @@ impl VerifiedDaemon {
                 &child
             };
             if dir.metadata().ok()?.uid() != lock.uid() {
+                if last.is_some() {
+                    owner_changed();
+                }
                 return None;
             }
             let (parent, started) = process_identity(dir)?;
-            if last.is_some_and(|last| last.started != started) {
-                owner_changed();
+            if last.is_some_and(|last| last.started != started)
+                || (owner != main_pid && parent != main_pid)
+            {
+                if last.is_some() {
+                    owner_changed();
+                }
                 return None;
             }
             if owner != main_pid {
-                if parent != main_pid {
-                    return None;
-                }
                 let exe = statat(dir, "exe", AtFlags::empty()).ok()?;
                 let monitor = statat(main, "exe", AtFlags::empty()).ok()?;
                 if (exe.st_dev, exe.st_ino) != (monitor.st_dev, monitor.st_ino) {
+                    if last.is_some() {
+                        owner_changed();
+                    }
                     return None;
                 }
             }
@@ -971,11 +1000,13 @@ impl DescriptorSearch<'_> {
         )
         .ok()?;
         if let Some(fd) = previous {
-            let matches = self.matches(process, &fds, owner, &fd.to_string())?;
-            if !matches {
-                owner_changed();
+            match self.matches(process, &fds, owner, &fd.to_string()) {
+                Ok(true) => return Some(fd),
+                Ok(false) => owner_changed(),
+                Err(error) if error.kind() == std::io::ErrorKind::NotFound => owner_changed(),
+                Err(_) => (),
             }
-            return matches.then_some(fd);
+            return None;
         }
         for entry in Dir::read_from(&fds).ok()? {
             if self.entries_left == 0 || Instant::now() >= self.deadline {
@@ -985,7 +1016,7 @@ impl DescriptorSearch<'_> {
             let entry = entry.ok()?;
             let name = entry.file_name().to_str().ok()?;
             if let Ok(fd) = name.parse()
-                && self.matches(process, &fds, owner, name) == Some(true)
+                && matches!(self.matches(process, &fds, owner, name), Ok(true))
             {
                 return Some(fd);
             }
@@ -1000,10 +1031,11 @@ impl DescriptorSearch<'_> {
         fds: &rustix::fd::OwnedFd,
         owner: u32,
         fd: &str,
-    ) -> Option<bool> {
-        let identity = || {
+    ) -> std::io::Result<bool> {
+        use std::io::ErrorKind;
+        let identity = || -> std::io::Result<_> {
             let wanted = StatxFlags::INO | StatxFlags::MNT_ID;
-            let stat = statx(fds, fd, AtFlags::empty(), wanted).ok()?;
+            let stat = statx(fds, fd, AtFlags::empty(), wanted)?;
             StatxFlags::from_bits_retain(stat.stx_mask)
                 .contains(wanted)
                 .then_some((
@@ -1011,13 +1043,14 @@ impl DescriptorSearch<'_> {
                     stat.stx_ino,
                     stat.stx_mnt_id,
                 ))
+                .ok_or_else(|| ErrorKind::Unsupported.into())
         };
         let (dev, ino, mount) = identity()?;
         if (dev, ino) != (self.lock.dev(), self.lock.ino()) {
-            return Some(false);
+            return Ok(false);
         }
         if self.info_left == 0 || Instant::now() >= self.deadline {
-            return None;
+            return Err(ErrorKind::WouldBlock.into());
         }
         self.info_left -= 1;
         let info = openat(
@@ -1025,9 +1058,8 @@ impl DescriptorSearch<'_> {
             format!("fdinfo/{fd}"),
             OFlags::RDONLY | OFlags::CLOEXEC,
             Mode::empty(),
-        )
-        .ok()?;
-        let info = read_limited_string(File::from(info), MAX_SHOW_OUTPUT as u64).ok()?;
+        )?;
+        let info = read_limited_string(File::from(info), MAX_SHOW_OUTPUT as u64)?;
         // All three fields come from the same kernel fdinfo snapshot. Recheck the
         // descriptor slot after the read so closing or reusing it invalidates the match.
         let number = |field| {
@@ -1037,15 +1069,13 @@ impl DescriptorSearch<'_> {
                 .parse::<u64>()
                 .ok()
         };
-        Some(
-            number("mnt_id:")? == mount
-                && number("ino:")? == ino
-                && info
-                    .lines()
-                    .filter_map(|line| line.strip_prefix("lock:"))
-                    .any(|line| flock_owner(line, ino) == Some(owner))
-                && identity()? == (dev, ino, mount),
-        )
+        Ok(number("mnt_id:").ok_or(ErrorKind::InvalidData)? == mount
+            && number("ino:").ok_or(ErrorKind::InvalidData)? == ino
+            && info
+                .lines()
+                .filter_map(|line| line.strip_prefix("lock:"))
+                .any(|line| flock_owner(line, ino) == Some(owner))
+            && identity()? == (dev, ino, mount))
     }
 }
 
@@ -1199,7 +1229,10 @@ mod tests {
         let dir = std::env::temp_dir().join(format!("foamy-flock-{pid}"));
         fs::create_dir(&dir).unwrap();
         let path = dir.join("syncthing.lock");
-        let original = File::create_new(&path).unwrap();
+        // Keep the lock away from the low descriptor slots the probe itself opens.
+        let original = File::from(
+            rustix::io::fcntl_dupfd_cloexec(File::create_new(&path).unwrap(), 64).unwrap(),
+        );
         let main = File::open("/proc/self").unwrap();
         let paths = SystemPaths {
             lock_file: path.to_str().unwrap().into(),
@@ -1262,8 +1295,15 @@ mod tests {
         }
         original.lock().unwrap();
 
-        fs::rename(&path, dir.join("original")).unwrap();
         drop(original);
+        revoked.set(false);
+        assert!(check(None, Instant::now() + SHOW_TIMEOUT).is_none());
+        assert!(
+            revoked.get(),
+            "a closed lock descriptor must revoke its ownership"
+        );
+
+        fs::rename(&path, dir.join("original")).unwrap();
         let replacement = File::create_new(&path).unwrap();
         replacement.lock().unwrap();
         revoked.set(false);

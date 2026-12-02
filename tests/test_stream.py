@@ -1094,6 +1094,38 @@ class LifecycleTests(CoreTest):
         core.request("shutdown", "1")
         core.finish()
 
+    def test_offline_start_after_an_authenticated_daemon_stops(self):
+        for transition in ("between-reads", "deactivating", "last-api-reply"):
+            with self.subTest(transition=transition):
+                core = self.core()
+                self.assertEqual(controls(core.ready()["state"]["lifecycle"]), MANAGED)
+                unit = core.systemctl_state()
+                if transition == "between-reads":
+                    reply = dict(unit, after_show={"ActiveState": "inactive"})
+                elif transition == "deactivating":
+                    reply = dict(unit, ActiveState="deactivating")
+                else:
+                    reply = unit
+
+                    def stop_on_last_reply(_handler, path, core=core, unit=unit):
+                        if path == "/rest/system/paths":
+                            core.systemctl_path.write_text(json.dumps(dict(unit, ActiveState="inactive")))
+                            return False
+                        return core.systemctl_state()["ActiveState"] == "inactive"
+
+                    core.syncthing.before_reply = stop_on_last_reply
+                core.systemctl_path.write_text(json.dumps(reply))
+                core.request("refresh", "shutdown")
+                core.syncthing.before_reply = None
+                self.assertFalse(core.latest_state()["lifecycle"]["canControl"])
+                core.systemctl_path.write_text(json.dumps(dict(unit, ActiveState="inactive")))
+                core.syncthing.down = lambda c=core: c.systemctl_state()["ActiveState"] != "active"
+                result = core.action("lifecycle.start", "restart")
+                self.assertTrue(result["ok"], result)
+                self.assertEqual(core.calls().count(["systemctl", "--user", "start", UNIT]), 1)
+                core.request("shutdown", "done")
+                core.finish()
+
     def test_a_healthy_instance_with_an_inactive_unit_is_external(self):
         # Syncshell issue 45: a Syncthing that answers while the user unit is
         # inactive was started by someone else. No Start button, and it stays
@@ -1214,6 +1246,22 @@ class LifecycleTests(CoreTest):
                 )
                 core.request("shutdown", "done")
                 core.finish()
+
+    def test_offline_stop_rechecks_a_temporarily_unavailable_lock(self):
+        core = self.core()
+        self.assertEqual(controls(core.ready()["state"]["lifecycle"]), MANAGED)
+        core.syncthing.down = lambda: True
+        lock = core.home / "syncthing.lock"
+        inaccessible = core.home / "unavailable.lock"
+        lock.rename(inaccessible)
+        result = core.action("lifecycle.stop", "unavailable")
+        self.assertEqual(result.get("error", {}).get("code"), "lifecycle_forbidden", result)
+        stop = ["systemctl", "--user", "stop", UNIT]
+        self.assertNotIn(stop, core.calls())
+        inaccessible.rename(lock)
+        result = core.action("lifecycle.stop", "restored")
+        self.assertTrue(result["ok"], result)
+        self.assertEqual(core.calls().count(stop), 1)
 
     def test_confirmation_change_preserves_only_the_same_owner(self):
         for change, recover in (({"UnitFileState": "disabled"}, True), ({"MainPID": 0}, False)):

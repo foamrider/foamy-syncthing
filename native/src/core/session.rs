@@ -277,7 +277,15 @@ impl Session {
         if observation.conflicts_with_paths(&paths, &self.target) {
             distrust(observation);
         }
-        snapshot.lifecycle = probe(observation, true, Some((&paths, &status.my_id)));
+        snapshot.lifecycle = probe(
+            observation,
+            true,
+            Some(systemd::AuthenticatedDaemon {
+                paths: &paths,
+                device: &status.my_id,
+                client,
+            }),
+        );
         snapshot.counts = normalized_counts(
             &hydrated.devices,
             &hydrated.folders,
@@ -372,7 +380,7 @@ impl Session {
         &self,
         observation: &mut systemd::Observation,
         online: bool,
-        paths: Option<(&client::SystemPaths, &str)>,
+        paths: Option<systemd::AuthenticatedDaemon<'_>>,
         inspection: Option<&Inspection>,
         revoke: &dyn Fn(Revocation),
     ) -> Lifecycle {
