@@ -57,6 +57,12 @@ with open(path) as source:
 if state.get("fail"):
     sys.exit(1)
 if args[:2] == ["--user", "show"]:
+    if "after_show" in state:
+        following = dict(state)
+        following.update(following.pop("after_show"))
+        with open(path + ".new", "w") as output:
+            json.dump(following, output)
+        os.replace(path + ".new", path)
     if "show_delay" in state:
         time.sleep(state["show_delay"])
     # As systemd 262 prints them: only the properties asked for, ExecStart's

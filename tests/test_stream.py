@@ -1147,6 +1147,93 @@ class LifecycleTests(CoreTest):
         self.assertTrue(lifecycle["available"])
         self.assertEqual(core.calls().count(["systemctl", "--user", "stop", UNIT]), 1)
 
+    def test_show_timeout_after_deactivating_preserves_transition(self):
+        core = self.core(systemctl={"after_action": {"ActiveState": "deactivating", "after_show": {"show_delay": 60}}})
+        self.assertEqual(controls(core.ready()["state"]["lifecycle"]), MANAGED)
+        core.syncthing.down = lambda: core.systemctl_state()["ActiveState"] == "deactivating"
+        result = core.action("lifecycle.stop", "stop", timeout=14)
+        self.assertEqual(result.get("error", {}).get("code"), "lifecycle_timeout", result)
+        state = core.latest_state()["lifecycle"]
+        self.assertEqual(state.get("activeState"), "deactivating", state)
+        self.assertTrue(state["available"])
+        self.assertEqual(core.calls().count(["systemctl", "--user", "stop", UNIT]), 1)
+
+    def test_command_timeout_keeps_preflight_evidence(self):
+        for command in ("busctl", "confirming-show", "paths"):
+            with self.subTest(command=command):
+                core = self.core()
+                self.assertEqual(controls(core.ready()["state"]["lifecycle"]), MANAGED)
+                unit = core.systemctl_state()
+                if command == "paths":
+                    unit["ActiveState"] = "inactive"
+                    core.syncthing.down = lambda c=core: c.systemctl_state()["ActiveState"] == "inactive"
+                    (core.home / "paths").write_text("import time\ntime.sleep(60)\n")
+                    slow = unit
+                elif command == "busctl":
+                    slow = dict(unit, busctl="hang")
+                else:
+                    slow = dict(unit, after_show={"show_delay": 60})
+                core.systemctl_path.write_text(json.dumps(slow))
+                action = "start" if command == "paths" else "stop"
+                result = core.action("lifecycle." + action, "timeout", timeout=14)
+                self.assertEqual(result.get("error", {}).get("code"), "lifecycle_timeout", result)
+                self.assertEqual(controls(core.latest_state()["lifecycle"]), MANAGED)
+                self.assertNotIn(["systemctl", "--user", action, UNIT], core.calls())
+                if command != "paths":
+                    core.systemctl_path.write_text(json.dumps(unit))
+                    core.syncthing.down = lambda: True
+                    self.assertTrue(core.action("lifecycle.stop", "offline-retry")["ok"])
+                core.request("shutdown", "done")
+                core.finish()
+
+    def test_offline_actions_after_inconclusive_online_inspection(self):
+        for case in ("same-owner", "changed-owner", "stopped"):
+            with self.subTest(case=case):
+                core = self.core(systemctl={"busctl": "fail"} if case == "stopped" else {})
+                state = core.ready()["state"]
+                unit = core.systemctl_state()
+                if case != "stopped":
+                    self.assertEqual(controls(state["lifecycle"]), MANAGED)
+                    core.systemctl_path.write_text(json.dumps(dict(unit, busctl="fail")))
+                    core.request("refresh", "inspection-failed")
+                self.assertEqual(controls(core.latest_state()["lifecycle"]), EXTERNAL)
+                if case == "stopped":
+                    core.set_systemctl({"ActiveState": "inactive"})
+                elif case == "changed-owner":
+                    core.set_systemctl({})
+                else:
+                    core.systemctl_path.write_text(json.dumps(unit))
+                core.syncthing.down = lambda c=core, case=case: (
+                    case != "stopped" or c.systemctl_state()["ActiveState"] == "inactive"
+                )
+                action = "start" if case == "stopped" else "stop"
+                result = core.action("lifecycle." + action, "retry")
+                self.assertEqual(result["ok"], case != "changed-owner", result)
+                self.assertEqual(
+                    core.calls().count(["systemctl", "--user", action, UNIT]), int(case != "changed-owner")
+                )
+                core.request("shutdown", "done")
+                core.finish()
+
+    def test_confirmation_change_preserves_only_the_same_owner(self):
+        for change, recover in (({"UnitFileState": "disabled"}, True), ({"MainPID": 0}, False)):
+            with self.subTest(change=change):
+                core = self.core()
+                self.assertEqual(controls(core.ready()["state"]["lifecycle"]), MANAGED)
+                unit = core.systemctl_state()
+                core.systemctl_path.write_text(json.dumps(dict(unit, after_show=change)))
+                core.request("refresh", "changed")
+                self.assertFalse(core.latest_state()["lifecycle"]["canControl"])
+                # Restore the original manager reply. A positive owner conflict must
+                # survive this, while a change to enablement alone leaves the owner valid.
+                core.systemctl_path.write_text(json.dumps(unit))
+                core.syncthing.down = lambda: True
+                result = core.action("lifecycle.stop", "offline")
+                self.assertEqual(result["ok"], recover, result)
+                self.assertEqual(core.calls().count(["systemctl", "--user", "stop", UNIT]), int(recover))
+                core.request("shutdown", "done")
+                core.finish()
+
     def test_expired_probe_preserves_only_uncontradicted_evidence(self):
         for case in ("preflight", "confirmation", "device", "unit", "inode", "unlocked"):
             with self.subTest(case=case):
@@ -1833,6 +1920,22 @@ class VersionTests(CoreTest):
         self.assertEqual(self.version_reads(core), 3)
         core.request("shutdown", "6")
         core.finish()
+
+    def test_version_recovers_after_mid_hydration_outage(self):
+        for endpoint in ("/rest/config/devices", "/rest/system/paths"):
+            with self.subTest(endpoint=endpoint):
+                core = self.core(start=False)
+                core.syncthing.before_reply = lambda _h, p, endpoint=endpoint: p in ("/rest/system/version", endpoint)
+                core.start()
+                self.assertFalse(core.ready()["state"]["connection"]["online"])
+                core.syncthing.before_reply = None
+                self.assertTrue(core.request("refresh", "recover")["ok"])
+                self.assertEqual(core.latest_state()["identity"].get("version"), "v2.0.10")
+                reads = self.version_reads(core)
+                self.assertTrue(core.request("refresh", "again")["ok"])
+                self.assertEqual(self.version_reads(core), reads)
+                core.request("shutdown", "done")
+                core.finish()
 
     def test_a_failed_version_read_hides_it_without_an_error(self):
         core = self.core(start=False)

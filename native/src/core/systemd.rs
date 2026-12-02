@@ -16,6 +16,7 @@
 //! configuration in a string or a file that the core does not parse, and
 //! systemd expands `$NAME`, `${NAME}` and `$$` only when it starts the unit.
 
+use std::cell::Cell;
 use std::collections::BTreeMap;
 use std::fs::{self, File};
 use std::os::unix::fs::MetadataExt;
@@ -90,39 +91,76 @@ pub fn apply(unit: &str, action: &str) -> Result<(), String> {
     Ok(())
 }
 
-fn probe_timeout(deadline: Instant) -> Duration {
-    SHOW_TIMEOUT.min(deadline.saturating_duration_since(Instant::now()))
+#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+enum InspectionFailure {
+    Unavailable,
+    TimedOut,
 }
 
-fn show(unit: &str, deadline: Instant) -> Option<BTreeMap<String, String>> {
-    let output = Bounded::new("systemctl")
-        .args([
-            "--user",
-            "show",
-            unit,
-            "--no-pager",
-            "--property=LoadState",
-            "--property=ActiveState",
-            "--property=UnitFileState",
-            "--property=FragmentPath",
-            "--property=MainPID",
-            "--property=InvocationID",
-        ])
-        .timeout(probe_timeout(deadline))
-        .max_output(MAX_SHOW_OUTPUT)
-        .run()
-        .ok()?;
-    if !output.success() {
-        return None;
-    }
-    let text = String::from_utf8_lossy(&output.stdout);
-    let mut properties = BTreeMap::new();
-    for line in text.split('\n') {
-        if let Some((key, value)) = line.split_once('=') {
-            properties.insert(key.to_string(), value.trim().to_string());
+/// One probe shares a deadline. An unreadable command says nothing about ownership.
+pub struct Inspection {
+    deadline: Instant,
+    failure: Cell<Option<InspectionFailure>>,
+}
+
+impl Inspection {
+    pub fn until(deadline: Instant) -> Self {
+        Self {
+            deadline,
+            failure: Cell::new(None),
         }
     }
-    Some(properties)
+
+    pub fn timed_out(&self) -> bool {
+        self.failure.get() == Some(InspectionFailure::TimedOut) || Instant::now() >= self.deadline
+    }
+
+    fn failed(&self, why: InspectionFailure) {
+        self.failure.set(self.failure.get().max(Some(why)));
+    }
+
+    fn read<T>(&self, command: Bounded, parse: impl FnOnce(&[u8]) -> Option<T>) -> Option<T> {
+        let timeout = SHOW_TIMEOUT.min(self.deadline.saturating_duration_since(Instant::now()));
+        if timeout.is_zero() || self.failure.get() == Some(InspectionFailure::TimedOut) {
+            self.failed(InspectionFailure::TimedOut);
+            return None;
+        }
+        let output = command.timeout(timeout).max_output(MAX_SHOW_OUTPUT).run();
+        let result = match output {
+            Ok(output) if output.timed_out => Err(InspectionFailure::TimedOut),
+            Ok(output) if output.success() => {
+                parse(&output.stdout).ok_or(InspectionFailure::Unavailable)
+            }
+            _ => Err(InspectionFailure::Unavailable),
+        };
+        result.inspect_err(|failure| self.failed(*failure)).ok()
+    }
+}
+
+fn show(unit: &str, inspection: &Inspection) -> Option<BTreeMap<String, String>> {
+    let command = Bounded::new("systemctl").args([
+        "--user",
+        "show",
+        unit,
+        "--no-pager",
+        "--property=LoadState",
+        "--property=ActiveState",
+        "--property=UnitFileState",
+        "--property=FragmentPath",
+        "--property=MainPID",
+        "--property=InvocationID",
+    ]);
+    inspection.read(command, |stdout| {
+        let text = std::str::from_utf8(stdout).ok()?;
+        let mut properties = BTreeMap::new();
+        for line in text.lines() {
+            let (key, value) = line.split_once('=')?;
+            properties.insert(key.to_string(), value.trim().to_string());
+        }
+        properties.get("LoadState")?;
+        properties.get("ActiveState")?;
+        Some(properties)
+    })
 }
 
 /// The unit's `ExecStart` commands, each the program systemd runs and its
@@ -135,29 +173,21 @@ struct Invocation {
 }
 
 /// The unit's invocation as systemd's bus holds it.
-fn invocation(unit: &str, deadline: Instant) -> Option<Invocation> {
+fn invocation(unit: &str, inspection: &Inspection) -> Option<Invocation> {
     let path = unit_object_path(unit);
-    let output = Bounded::new("busctl")
-        .args([
-            "--user",
-            "--json=short",
-            "get-property",
-            "org.freedesktop.systemd1",
-            path.as_str(),
-            "org.freedesktop.systemd1.Service",
-            "ExecStart",
-            "Environment",
-            "EnvironmentFiles",
-            "UnsetEnvironment",
-        ])
-        .timeout(probe_timeout(deadline))
-        .max_output(MAX_SHOW_OUTPUT)
-        .run()
-        .ok()?;
-    if !output.success() {
-        return None;
-    }
-    parse_invocation(&output.stdout)
+    let command = Bounded::new("busctl").args([
+        "--user",
+        "--json=short",
+        "get-property",
+        "org.freedesktop.systemd1",
+        path.as_str(),
+        "org.freedesktop.systemd1.Service",
+        "ExecStart",
+        "Environment",
+        "EnvironmentFiles",
+        "UnsetEnvironment",
+    ]);
+    inspection.read(command, parse_invocation)
 }
 
 /// The unit's object path on systemd's bus (`sd_bus_path_encode`): each
@@ -294,7 +324,7 @@ pub fn probe(
     api_online: bool,
     paths: Option<(&SystemPaths, &str)>,
     observation: &mut Observation,
-    deadline: Instant,
+    inspection: &Inspection,
     revoke: &dyn Fn(Revocation),
 ) -> Lifecycle {
     observation.definition = None;
@@ -308,18 +338,17 @@ pub fn probe(
     if !binding.authorized || !valid_unit(&binding.unit) {
         return state;
     }
-    let Some(properties) = show(&binding.unit, deadline) else {
+    let Some(properties) = show(&binding.unit, inspection) else {
         state.error = "could not inspect authorized user service".into();
         return state;
     };
-    let observe_unit = |properties: &BTreeMap<String, String>, observation: &mut Observation| {
-        let why = observation.unit_revocation(properties, paths.is_some());
-        if let Some(why) = why {
-            observation.revoke(why);
-            revoke(why);
-        }
+    let invalidate = |observation: &mut Observation, why| {
+        observation.revoke(why);
+        revoke(why);
     };
-    observe_unit(&properties, observation);
+    if let Some(why) = observation.unit_revocation(&properties, paths.is_some()) {
+        invalidate(observation, why);
+    }
     let get = |key: &str| properties.get(key).map(String::as_str).unwrap_or("");
     state.active_state = bounded(get("ActiveState"), 64);
     state.unit_file_state = bounded(get("UnitFileState"), 64);
@@ -345,7 +374,7 @@ pub fn probe(
             binding,
             target,
             || {
-                let mut unit = invocation(&binding.unit, deadline)?;
+                let mut unit = invocation(&binding.unit, inspection)?;
                 let [(program, argv)] = unit.commands.as_slice() else {
                     return None;
                 };
@@ -366,15 +395,22 @@ pub fn probe(
                     let pid = get("MainPID").parse::<u32>().ok().filter(|pid| *pid != 0)?;
                     let main = File::open(format!("/proc/{pid}")).ok()?;
                     unit.environment = running_environment(&main, get("InvocationID"), &unit)?;
+                    let changed = Cell::new(false);
                     identity = VerifiedDaemon::from_paths(
                         paths,
                         observation.verified.as_deref(),
                         &main,
                         pid,
                         get("InvocationID"),
-                        deadline,
-                        &|| revoke(Revocation::UnitChanged),
+                        inspection.deadline,
+                        &|| {
+                            changed.set(true);
+                            revoke(Revocation::UnitChanged);
+                        },
                     );
+                    if changed.get() {
+                        observation.revoke(Revocation::UnitChanged);
+                    }
                     // Without a verified daemon, only a valid explicit launch can identify
                     // the target during an outage. A default depends on files present at startup.
                     if identity.is_none()
@@ -386,7 +422,7 @@ pub fn probe(
                         return None;
                     }
                 } else {
-                    let mut effective = manager_environment(deadline)?;
+                    let mut effective = manager_environment(inspection)?;
                     effective.extend(unit.environment);
                     unit.environment = effective;
                     if !valid_launch_directories(argv, &unit.environment) {
@@ -404,16 +440,34 @@ pub fn probe(
                     // A live, authenticated lock owner supplied this default.
                     Some(clean(&target.config_path))
                 } else {
-                    service_config_path(program, data, environment, deadline)
+                    service_config_path(program, data, environment, inspection)
                 }
             },
         );
-        // A restart or state transition during inspection invalidates the evidence.
+        // A changing snapshot cannot confirm an action. Only a change to the
+        // unit or its owner invalidates the evidence used by the next probe.
         if let Some(matched) = matched
             && (!matched && !stopped
-                || show(&binding.unit, deadline).is_some_and(|after| {
-                    observe_unit(&after, observation);
-                    after == properties
+                || show(&binding.unit, inspection).is_some_and(|after| {
+                    if after == properties {
+                        return true;
+                    }
+                    let replaced = ["LoadState", "FragmentPath", "MainPID", "InvocationID"]
+                        .iter()
+                        .any(|key| {
+                            after.get(*key).is_some_and(|value| {
+                                !value.is_empty() && Some(value) != properties.get(*key)
+                            })
+                        });
+                    if let Some(why) = observation
+                        .unit_revocation(&after, paths.is_some())
+                        .or(replaced.then_some(Revocation::UnitChanged))
+                    {
+                        invalidate(observation, why);
+                    } else {
+                        inspection.failed(InspectionFailure::Unavailable);
+                    }
+                    false
                 }))
         {
             state.target_match = matched;
@@ -423,9 +477,14 @@ pub fn probe(
         } else {
             state.error = "could not inspect authorized user service".into();
         }
-        observation.verified = identity.filter(|_| state.target_match).map(Arc::new);
+        if inspection.failure.get().is_none() {
+            observation.verified = identity.filter(|_| state.target_match).map(Arc::new);
+        }
     } else {
         observation.verified = None;
+    }
+    if paths.is_some() && inspection.failure.get().is_none() {
+        observation.external = !state.active || !state.target_match;
     }
     if api_online && (!state.active || !state.target_match) {
         state.classification = "external".into();
@@ -779,8 +838,7 @@ impl VerifiedDaemon {
             entries_left: 4096,
             info_left: 8,
         };
-        let mut inspect = |owner, descriptor| {
-            let last = previous.filter(|last| last.owner == owner);
+        let mut inspect = |owner, last: Option<&Self>| {
             if Instant::now() >= deadline {
                 return None;
             }
@@ -809,7 +867,12 @@ impl VerifiedDaemon {
                     return None;
                 }
             }
-            let descriptor = search.find(dir, owner, descriptor, owner_changed)?;
+            let descriptor = search.find(
+                dir,
+                owner,
+                last.map(|known| known.descriptor),
+                owner_changed,
+            )?;
             if process_identity(dir)? != (parent, started) {
                 if last.is_some() {
                     owner_changed();
@@ -823,7 +886,7 @@ impl VerifiedDaemon {
         };
         // Check the known descriptor directly. The global list can stop nominating
         // this owner after unlock, even while its fdinfo remains readable.
-        let known = previous.and_then(|last| inspect(last.owner, Some(last.descriptor)));
+        let known = previous.and_then(|last| inspect(last.owner, Some(last)));
         let (owner, started, descriptor) = if let Some(known) = known {
             known
         } else {
@@ -1077,29 +1140,23 @@ fn directory_environment<'a>(
     Some(environment)
 }
 
-fn manager_environment(deadline: Instant) -> Option<BTreeMap<String, String>> {
-    let output = Bounded::new("busctl")
-        .args([
-            "--user",
-            "--json=short",
-            "get-property",
-            "org.freedesktop.systemd1",
-            "/org/freedesktop/systemd1",
-            "org.freedesktop.systemd1.Manager",
-            "Environment",
-        ])
-        .timeout(probe_timeout(deadline))
-        .max_output(MAX_SHOW_OUTPUT)
-        .run()
-        .ok()?;
-    if !output.success() {
-        return None;
-    }
-    let manager: Property<Vec<String>> = serde_json::from_slice(&output.stdout).ok()?;
-    if manager.signature != "as" {
-        return None;
-    }
-    directory_environment(manager.data.iter().map(String::as_bytes))
+fn manager_environment(inspection: &Inspection) -> Option<BTreeMap<String, String>> {
+    let command = Bounded::new("busctl").args([
+        "--user",
+        "--json=short",
+        "get-property",
+        "org.freedesktop.systemd1",
+        "/org/freedesktop/systemd1",
+        "org.freedesktop.systemd1.Manager",
+        "Environment",
+    ]);
+    inspection.read(command, |stdout| {
+        let manager: Property<Vec<String>> = serde_json::from_slice(stdout).ok()?;
+        if manager.signature != "as" {
+            return None;
+        }
+        directory_environment(manager.data.iter().map(String::as_bytes))
+    })
 }
 
 /// Ask the installed unit binary for the default, with only directory variables.
@@ -1107,7 +1164,7 @@ fn service_config_path(
     program: &str,
     data_directory: Option<&str>,
     environment: &BTreeMap<String, String>,
-    deadline: Instant,
+    inspection: &Inspection,
 ) -> Option<String> {
     let binary = super::gocompat::look_path("syncthing")?;
     if fs::canonicalize(&binary).ok()? != fs::canonicalize(program).ok()? {
@@ -1127,7 +1184,7 @@ fn service_config_path(
     if let Some(dir) = data_directory {
         command = command.env("STDATADIR", dir);
     }
-    super::discovery::config_path_from(command, probe_timeout(deadline))
+    inspection.read(command.arg("paths"), super::discovery::parse_config_path)
 }
 
 #[cfg(test)]
@@ -1170,6 +1227,13 @@ mod tests {
         original.lock().unwrap();
         let verified = probe(api, None).expect("MainPID holds the exclusive flock");
         assert!(probe(None, Some(&verified)).is_some());
+
+        // Model PID reuse while the current process holds the real flock.
+        let mut stale = probe(api, None).unwrap();
+        stale.started = stale.started.wrapping_sub(1);
+        assert!(probe(None, Some(&stale)).is_none());
+        let current = probe(api, Some(&stale)).expect("fresh probe identifies the replacement");
+        assert!(probe(None, Some(&current)).is_some());
 
         // An inconclusive probe must preserve the evidence. A completed probe of
         // the same descriptor after unlock must invalidate it, even before commit.

@@ -9,7 +9,7 @@ use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::{Duration, Instant};
 
 use super::client::{self, Client, Code};
-use super::systemd::{self, Binding, Revocation};
+use super::systemd::{self, Binding, Inspection, Revocation};
 use super::types::*;
 
 /// Live, nonsecret host intent (`configure`).
@@ -151,11 +151,12 @@ impl Session {
         let mut cache = state.cache.clone();
         // Only conclusive negative evidence survives an expired verification.
         let revoked = Cell::new(None);
-        let (snapshot, _) = self.hydrate(&mut cache, &client, Some(deadline), None, &|why| {
+        let inspection = Inspection::until(deadline);
+        let (snapshot, _) = self.hydrate(&mut cache, &client, Some(&inspection), None, &|why| {
             revoked.set(revoked.get().max(Some(why)));
         });
         let mut published = lock(&self.state);
-        if Instant::now() >= deadline {
+        if inspection.timed_out() {
             if let Some(why) = revoked.get() {
                 state.cache.observation.revoke(why);
             }
@@ -177,7 +178,7 @@ impl Session {
         &self,
         cache: &mut Hydration,
         client: &Client,
-        deadline: Option<Instant>,
+        inspection: Option<&Inspection>,
         superseded: Option<&AtomicBool>,
         revoke: &dyn Fn(Revocation),
     ) -> (Snapshot, Option<client::Error>) {
@@ -209,7 +210,7 @@ impl Session {
             if superseded.is_some_and(|flag| flag.load(Ordering::Acquire)) {
                 Lifecycle::default()
             } else {
-                self.probe_lifecycle(observation, online, paths, deadline, revoke)
+                self.probe_lifecycle(observation, online, paths, inspection, revoke)
             }
         };
         let distrust = |observation: &mut systemd::Observation| {
@@ -262,20 +263,21 @@ impl Session {
         if observation.conflicts_with_device(&status.my_id) {
             distrust(observation);
         }
-        let hydrated = match Self::load_authenticated(client, &status, &mut cache.version) {
-            Ok(hydrated) => hydrated,
-            Err(error) => return failed(snapshot, observation, error),
-        };
         // Read the running paths and recheck the unit last, immediately before an action.
-        let paths = match client.system_paths() {
-            Ok(paths) => paths,
-            Err(error) => return failed(snapshot, observation, error),
+        let (hydrated, paths) = match Self::load_authenticated(client, &status, &mut cache.version)
+            .and_then(|hydrated| Ok((hydrated, client.system_paths()?)))
+        {
+            Ok(complete) => complete,
+            Err(error) => {
+                // Retry a missing version after a partial refresh; keep a known version of this daemon.
+                cache.version.take_if(|(_, version)| version.is_empty());
+                return failed(snapshot, observation, error);
+            }
         };
         if observation.conflicts_with_paths(&paths, &self.target) {
             distrust(observation);
         }
         snapshot.lifecycle = probe(observation, true, Some((&paths, &status.my_id)));
-        observation.external = snapshot.lifecycle.classification == "external";
         snapshot.counts = normalized_counts(
             &hydrated.devices,
             &hydrated.folders,
@@ -371,7 +373,7 @@ impl Session {
         observation: &mut systemd::Observation,
         online: bool,
         paths: Option<(&client::SystemPaths, &str)>,
-        deadline: Option<Instant>,
+        inspection: Option<&Inspection>,
         revoke: &dyn Fn(Revocation),
     ) -> Lifecycle {
         let state = systemd::probe(
@@ -380,7 +382,7 @@ impl Session {
             online,
             paths,
             observation,
-            deadline.unwrap_or_else(|| Instant::now() + Duration::from_secs(15)),
+            inspection.unwrap_or(&Inspection::until(Instant::now() + Duration::from_secs(15))),
             revoke,
         );
         if !online && observation.external {
