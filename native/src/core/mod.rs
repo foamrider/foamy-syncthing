@@ -14,6 +14,7 @@ pub mod discovery;
 pub mod events;
 pub mod gocompat;
 pub mod http;
+pub mod listener;
 pub mod protocol;
 pub mod session;
 pub mod systemd;
@@ -106,8 +107,14 @@ fn new_client(target: Target) -> Result<Client, Error> {
     } else {
         None
     };
+    let mut transport = http::Transport::new(address, tls);
+    // Plain HTTP has no proof of its own: the kernel gives it (socket
+    // tables for TCP, peer credentials for a Unix socket).
+    if scheme == "http" {
+        transport = transport.with_listener_check(Arc::new(listener::Check::system()));
+    }
     Ok(Client::new(
-        http::Transport::new(address, tls),
+        transport,
         target.api_key,
         scheme,
         target.endpoint,

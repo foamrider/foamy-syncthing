@@ -2,6 +2,34 @@
 
 ## Unreleased
 
+- Send the API key over plain HTTP only to a listener the kernel proves.
+  TCP: the connection must stay on this host, and the listening sockets in
+  the table (`/proc/net/tcp` or `tcp6`) whose listener took it must belong
+  to you or root, before the connect and after it; once the core verified
+  Syncthing's process, that process must hold them open. A `unix://` GUI
+  socket: the process listening on it must run as you or root, and be the
+  verified Syncthing process. Until that verification, any of your own
+  processes listening there passes. This holds on every new connection
+  (the event stream's reconnects too; kept connections end when the
+  verified process changes), and the core writes nothing on a connection
+  that fails and stops using the connections it kept; the popup says
+  "Syncthing not verified" as soon as the event stream or an action meets
+  such a connection, also while a Start or Stop runs, and again shows the
+  newest state once Syncthing answers or fails in another way; Start and
+  Stop stay as in an outage. A Syncthing on another host now needs HTTPS. Many short
+  connections of another local user can fill the socket table past the
+  check's bound; the core then sends nothing. Before, the key went out on
+  the first connection to the address, to whatever listened there.
+- Install Syncthing only when nothing customizes its user service: the
+  install button's check now looks for a `syncthing.service` unit file,
+  drop-in or `.wants/`, `.requires/` or `.upholds/` entry in every directory
+  the user manager loads units from (not only `~/.config/systemd/user`), and
+  after the package install the script enables the unit only when systemd
+  loaded the package's own `/usr/lib/systemd/user/syncthing.service` under
+  its own name and nothing adds to it, and checks again once it runs.
+  Before, a leftover unit or drop-in in another directory was enabled and
+  started.
+
 - Show where the keys are: after an arrow key the tab, row or header
   button with the cursor (Settings too, with foamy-kit 0.16), and the
   unlink confirmation's button the keys select, draws a 1 px accent

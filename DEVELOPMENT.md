@@ -35,6 +35,42 @@ Targets Omarchy 4.5, with runtime feature detection only.
 - Nothing polls for the UI while the popup is closed; the install probe runs
   only while Syncthing is offline; the conflict scan runs on folder-set
   changes and the 5-minute timer.
+- Plain HTTP: the transport (`native/src/core/http.rs`) asks the listener
+  check (`listener.rs`) before and after each TCP connect and writes nothing
+  unless the connection stays on this host and the table whose listener
+  took it (found by the connection's open server-side row) showed the
+  same proven sockets both times, in the same form (base or strong); a
+  change of form is no proof and dials once more. The kernel can repeat
+  a row while the table grows: rows of one table with the same address
+  pair are one socket, each row's user checked; rows in both tables are
+  ambiguous. On a Unix socket it checks the peer credentials once
+  connected. A check that ends after the dial deadline is a timeout,
+  whatever it found; one that found a refusal first (`RefusedLate`) also
+  retires the kept connections. The session hands the
+  check the verified lock owner after each committed probe; a revocation
+  keeps that owner until its process exits. A new owner, or a dial that
+  ends `Unverified` (a failed proof, or a second stale one), starts a new
+  generation and closes the kept
+  connections; one handed out before is not written to (checked under
+  the generation's lock at the write) and the request dials again, for
+  every method. The published connection state follows the newest
+  observation: the event loop emits an `unverified` failure before its
+  refresh (`Session::report_failure`, also while a lifecycle action holds
+  the refresh state, unless that action published since: the count is
+  compared under the state lock), and `protocol.rs` writes event snapshots
+  as they come, also during a request; an action whose request fails the
+  check reports it the same way before its result; a refresh that began
+  before a reported failure does not publish an online state; a failure
+  of another kind replaces it, a repeat changes nothing, and the next
+  good poll refreshes. The dial deadline bounds the table reads and
+  descriptor scans (`Late`). Tests feed tables, credentials, stalls and
+  the moment of an owner change through the check's `Source` (and
+  `Transport::before_next_write`); test folders come from `scratch()`,
+  never a removed and recreated name; the
+  black-box tests give the fixture daemon the fake Syncthing's listener,
+  which it holds and listens on (`core_harness.fake_unit_process(listener=…)`).
+- Keep a test's descriptors few and close-on-exec: other tests count the
+  descriptors of this process and of the children they spawn.
 - To confirm an external daemon after a verified worker exits, also check
   the authorized monitor's pinned `task/<tid>/status` and `children` records.
   Check at most 128 threads, with 8 KiB for each status and 32 bytes for

@@ -301,7 +301,8 @@ function compactSummary(service, rows, translate, translatePlural) {
   if (!service.online) {
     result.title = service.summaryText || result.title
     // "Not installed" waits for nothing; the install button is the next step.
-    if (service.installationState === "missing")
+    // An unverified endpoint waits for nothing either; the error line says why.
+    if (service.installationState === "missing" || service.endpointUnverified)
       result.detail = ""
     // Name the file to clean up; the bar tooltip shows only the title.
     if (service.installationState === "incomplete" && service.installationBlocker)

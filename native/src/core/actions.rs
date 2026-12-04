@@ -14,6 +14,7 @@ use serde::Deserialize;
 use serde_json::Value;
 
 use super::client::{self, Code, FolderDevice};
+use super::events::shows_unverified;
 use super::gocompat::{self, base, clean, eval_symlinks, is_abs, join, paths_overlap, trim_space};
 use super::session::{Session, public_error};
 use super::systemd;
@@ -159,6 +160,17 @@ impl Session {
     fn after_ambiguous_mutation(&self, error: &client::Error) -> ActionResult {
         if ambiguous(error) {
             let _ = self.refresh();
+            return failed(error);
+        }
+        self.failed_request(error)
+    }
+
+    /// A request that failed. A failed listener check (the transport has
+    /// retired the connections proven earlier) is published first, as the
+    /// event loop would, so the state shows it with the result.
+    fn failed_request(&self, error: &client::Error) -> ActionResult {
+        if error.code == Code::Unverified && !shows_unverified(self) {
+            self.report_failure(error.clone(), &|_| {});
         }
         failed(error)
     }
@@ -177,7 +189,10 @@ impl Session {
             .into_iter()
             .find(|f| f.id == folder_id)
             .ok_or_else(|| rejected("folder_missing", "folder is no longer configured"))?;
-        let current = self.client.folder(folder_id).map_err(|e| failed(&e))?;
+        let current = self
+            .client
+            .folder(folder_id)
+            .map_err(|e| self.failed_request(&e))?;
         if current.id != snapshot.id || current.path != snapshot.path {
             return Err(rejected(
                 "folder_changed",
@@ -221,10 +236,13 @@ impl Session {
             {
                 continue;
             }
-            if let Err(error) = self.client.rescan(&folder.id)
-                && first_error.is_none()
-            {
-                first_error = Some(error);
+            match self.client.rescan(&folder.id) {
+                // A failed check ends the action, so its result and the state agree.
+                Err(error) if error.code == Code::Unverified => {
+                    return self.failed_request(&error);
+                }
+                Err(error) if first_error.is_none() => first_error = Some(error),
+                _ => {}
             }
         }
         if let Some(error) = self.refresh().1 {
@@ -272,11 +290,11 @@ impl Session {
         }
         let folders = match self.client.folders() {
             Ok(folders) => folders,
-            Err(error) => return failed(&error),
+            Err(error) => return self.failed_request(&error),
         };
         let status = match self.client.status() {
             Ok(status) => status,
-            Err(error) => return failed(&error),
+            Err(error) => return self.failed_request(&error),
         };
         if let Some(rejection) =
             validate_unused_folder(folder_id, &canonical, &folders, &status.tilde)
@@ -285,11 +303,11 @@ impl Session {
         }
         let devices = match self.client.devices() {
             Ok(devices) => devices,
-            Err(error) => return failed(&error),
+            Err(error) => return self.failed_request(&error),
         };
         let pending = match self.client.pending_folders() {
             Ok(pending) => pending,
-            Err(error) => return failed(&error),
+            Err(error) => return self.failed_request(&error),
         };
         let local_id = self.current().state.identity.device_id;
         let selected = match validate_selected_devices(args, &devices, &pending, &local_id) {
@@ -298,7 +316,7 @@ impl Session {
         };
         let mut defaults = match self.client.default_folder() {
             Ok(defaults) => defaults,
-            Err(error) => return failed(&error),
+            Err(error) => return self.failed_request(&error),
         };
         let mut label = trim_space(args.label).to_string();
         if label.is_empty() && !args.pending_device_id.is_empty() {
@@ -354,7 +372,7 @@ impl Session {
         }
         let suggestion = match self.client.random_string(10) {
             Ok(suggestion) => trim_space(&suggestion).to_lowercase(),
-            Err(error) => return failed(&error),
+            Err(error) => return self.failed_request(&error),
         };
         if suggestion.len() != 10 || !safe_name(&suggestion) {
             return rejected(

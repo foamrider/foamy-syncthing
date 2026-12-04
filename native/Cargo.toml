@@ -18,6 +18,10 @@ serde_json = "1"
 # Unix-socket connect (`net`), and getuid and getrandom (`rand`) for
 # pick-folder's D-Bus authentication and handle token.
 rustix = { version = "1.1", default-features = false, features = ["std", "fs", "process", "event", "net", "rand"] }
+# SO_PEERCRED for a Unix-socket GUI (core/listener.rs): rustix's UCred holds
+# the pid as a nonzero Pid, but the kernel reports 0 for a peer outside this
+# pid namespace. Already linked (getrandom), with the same features.
+libc = { version = "0.2.191", default-features = false }
 # HTTPS to the Syncthing GUI: the pinned-certificate and insecure verifiers
 # and the client connection (the kit's version and features; no aws-lc-rs, C).
 rustls = { version = "0.23.31", default-features = false, features = ["std", "tls12"] }

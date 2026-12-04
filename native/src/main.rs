@@ -79,7 +79,15 @@
 //!   sent only as `X-API-Key` on authenticated requests to the selected
 //!   endpoint (never to `/rest/noauth/health`, never across a redirect to
 //!   another origin) and never appears in argv, the environment, stdout,
-//!   stderr, snapshots or errors.
+//!   stderr, snapshots or errors. Over plain HTTP a connection carries no
+//!   request until its listener passed the listener check
+//!   (`core/listener.rs`). TCP: the connection stays on this host, and the
+//!   listeners of the table (`/proc/net/tcp` or `tcp6`) that took it belong
+//!   to this user or root and are held by the verified lock owner while it
+//!   lives, the same sockets before and after the connect. Unix socket:
+//!   `SO_PEERCRED` names this user or root, and the verified lock owner
+//!   while it lives. Otherwise the error code is `unverified`, and the
+//!   connections kept open are not used again.
 //! - Transport: loopback (or any configured) HTTP/1.1 or a Unix socket (a
 //!   `unix://` URL's path percent-decoded like Go's `URL.Path`), no proxy;
 //!   3 s connect (a host name's lookup included; at most 8 lookups in
@@ -95,7 +103,9 @@
 //! - stdin requests and stdout frames are one JSON object per line, at most
 //!   8 MiB with the newline. Requests: `refresh`, `configure` (live
 //!   probe/refresh intervals), `action` and `shutdown`;
-//!   frames: `hello`, `snapshot`, `result`, `end`, `fatal`. Ported actions:
+//!   frames: `hello`, `snapshot`, `result`, `end`, `fatal`. The event loop's
+//!   snapshots are written as they are published, also while a request
+//!   runs. Ported actions:
 //!   `folder.pause`, `folder.resume`, `folder.forget`, `folder.add-existing`,
 //!   `folder.suggest-id`, `folder.recheck-errors`, `lifecycle.start`,
 //!   `lifecycle.stop`; every other name is `unsupported_action`.

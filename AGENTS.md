@@ -35,7 +35,28 @@ rules a change must keep.
   into the `X-API-Key` header of authenticated requests to the selected
   endpoint (never on `/rest/noauth/health`, never across a cross-origin
   redirect). With TLS on, the GUI certificate stays pinned; `--insecure-tls`
-  stays limited to an explicit HTTPS endpoint.
+  stays limited to an explicit HTTPS endpoint. Over plain HTTP, a
+  connection carries a request only after the listener check
+  (`native/src/core/listener.rs`) passed. TCP, any address: the connection
+  stays on this host; its server-side row names the table (`tcp` or
+  `tcp6`) whose listeners decide (a v4-mapped wildcard takes IPv4 too;
+  for an IPv4 peer the v4-mapped listeners of `tcp6` count in `tcp`);
+  that row is open, and it and those listeners belong to this user or
+  root, are the same sockets in the same form before and after the
+  connect, and are held by the verified lock owner while that process
+  lives, in both checks. Both tables must be read in both checks; a check
+  that ends late is a timeout. Read each table once per check, at most 2 MiB plus
+  one byte and 16384 entries, 16 listeners, 4096 descriptors, 8 resolved
+  addresses, within the dial deadline; anything else is no proof, so a
+  remote Syncthing needs HTTPS. Unix socket: the `SO_PEERCRED` uid is this
+  user's or root's, and the pid is the verified lock owner's while it
+  lives. Rows of one table with the same address pair are one socket
+  (the kernel repeats rows); check each row's user. A new owner, an
+  `unverified` dial (also after a second stale proof) or a late check that
+  found a refusal retires every kept connection; compare the generation under its lock as the request is
+  written, and dial again for any method when it changed. Publish the
+  newest observation of the connection. `unverified` is not evidence of another daemon: it never
+  latches the lifecycle as external.
 - **Lifecycle**: inspect only the `--lifecycle-authorized` user unit. Read
   `LoadState`, `ActiveState`, `UnitFileState`, `FragmentPath`, `MainPID` and
   `InvocationID` with `systemctl --user show` to identify its state and
@@ -102,7 +123,16 @@ python3 "$FOAMY_KIT"/preview/i18n_runtime.py .
 fake `systemctl` and `busctl`); `tests/test_conflicts.py` the scan's;
 `tests/test_pick_folder.py` the folder chooser's (a private `dbus-daemon`,
 never the session bus); `tests/test_install_script.py` the install
-script's (fake `omarchy`, `systemctl` and `uwsm-app`).
+script's (fake `omarchy`, `systemctl`, `busctl`, `pacman` and `uwsm-app`).
+
+The install script checks the user manager's whole `UnitPath` (from
+`busctl`) for a `syncthing.service` file, drop-in or dependency entry
+(`.wants/`, `.requires/`, `.upholds/`) before the package install. After
+`daemon-reload` it enables the unit only when `systemctl --user show`
+reports the package's own fragment, no drop-in, no source path and no other
+name, and the search path holds no drop-in or dependency entry; it runs the
+same check again after `enable --now` and then only reports. Keep these
+checks when you change it.
 
 <!-- foamy-kit review: begin; managed by foamy-kit sync.sh, edit outside this block -->
 ## Code review

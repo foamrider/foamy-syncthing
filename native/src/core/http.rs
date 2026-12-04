@@ -14,17 +14,31 @@
 //! long as the listener's backlog stays full, and a host name's lookup by
 //! the same dial deadline (`resolve`), since the resolver has its own
 //! timeouts and can't be interrupted.
+//!
+//! A plain-HTTP transport can carry a listener check (`listener.rs`). A
+//! TCP connection is used only when it stays on this host and the
+//! listening sockets that could take it passed the check both before the
+//! connect and after it, the same sockets both times; a Unix-socket
+//! connection only when its peer credentials pass. Nothing is written on a
+//! connection without that proof, so no request (and no API key) reaches
+//! an unverified listener; keep-alive reuse stays on proven connections.
+//! The proof holds for one generation: a new verified owner, or a dial
+//! that fails the check, retires every connection of the earlier one, and
+//! the generation is compared under its lock as the request is written.
 
 use std::ffi::{OsStr, OsString};
 use std::io::{self, BufRead, BufReader, Read, Write};
 use std::net::{IpAddr, Shutdown, SocketAddr, TcpStream, ToSocketAddrs};
+use std::os::fd::AsFd;
 use std::os::unix::net::UnixStream;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::mpsc::{self, RecvTimeoutError};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, RwLock};
 use std::time::{Duration, Instant};
 
 use foamy_helper::net::{DeadlineStream, TimeoutStream, is_deadline};
+
+use super::listener;
 use rustls::pki_types::ServerName;
 use rustls::{ClientConfig, ClientConnection, StreamOwned};
 
@@ -46,6 +60,8 @@ const MAX_CHUNK_OVERHEAD: usize = 16 << 10;
 /// runs on until the resolver gives up (musl: at most 60 s); past this many,
 /// a dial times out without starting another.
 const MAX_LOOKUPS: usize = 8;
+/// At most this many addresses of a name are dialed.
+const MAX_ADDRESSES: usize = 8;
 
 /// Where the endpoint is.
 #[derive(Clone, Debug)]
@@ -72,6 +88,12 @@ pub enum Failure {
     Malformed,
     /// The connection failed (for example, refused or reset).
     Connection,
+    /// The listener failed the listener check; nothing was sent.
+    Unverified,
+    /// Nothing was sent: the connection's proof went stale (a new
+    /// generation, or a change of form between its two checks). `request`
+    /// dials again, and reports a second one as `Unverified`.
+    Stale,
 }
 
 pub struct Response {
@@ -88,7 +110,16 @@ pub struct Transport {
     tls: Option<(Arc<ClientConfig>, ServerName<'static>)>,
     /// Checked before any handshake (Graviola needs these instructions).
     tls_usable: bool,
+    /// Plain HTTP only: who may listen on the endpoint.
+    listeners: Option<Arc<listener::Check>>,
+    /// The listener check's generation: a connection of an earlier one is
+    /// not written to again (`verified_owner`, `retire`). Lock order:
+    /// `generation`, then `idle`.
+    generation: RwLock<u64>,
     idle: Mutex<Vec<(Instant, Connection)>>,
+    /// A step run once before the next write, in tests.
+    #[cfg(test)]
+    before_write: Mutex<Option<Box<dyn FnOnce() + Send>>>,
 }
 
 enum Socket {
@@ -214,6 +245,8 @@ impl Write for Stream {
 
 struct Connection {
     reader: BufReader<Stream>,
+    /// `Transport::generation` when the connection was dialed.
+    generation: u64,
 }
 
 impl Drop for Connection {
@@ -302,7 +335,11 @@ fn resolve(
         })
         .map_err(|_| Failure::Connection)?;
     match receiver.recv_timeout(left) {
-        Ok(Ok(addresses)) if !addresses.is_empty() => Ok(addresses),
+        // The dial tries them in order; the rest would only add connects.
+        Ok(Ok(mut addresses)) if !addresses.is_empty() => {
+            addresses.truncate(MAX_ADDRESSES);
+            Ok(addresses)
+        }
         Ok(_) | Err(RecvTimeoutError::Disconnected) => Err(Failure::Dns),
         Err(RecvTimeoutError::Timeout) => Err(Failure::Timeout),
     }
@@ -421,8 +458,80 @@ impl Transport {
             host_header,
             tls_usable: tls.is_none() || foamy_helper::tls::cpu_supported(),
             tls,
+            listeners: None,
+            generation: RwLock::new(0),
             idle: Mutex::new(Vec::new()),
+            #[cfg(test)]
+            before_write: Mutex::new(None),
         }
+    }
+
+    /// Proves each listener before a connection is used (plain HTTP; with
+    /// TLS the pinned certificate is the proof).
+    pub fn with_listener_check(mut self, check: Arc<listener::Check>) -> Transport {
+        self.listeners = Some(check);
+        self
+    }
+
+    /// The Syncthing process the lifecycle code verified, for the strong
+    /// form. Connections proven before it changed are not used again.
+    pub fn verified_owner(&self, owner: listener::Owner) {
+        if let Some(check) = &self.listeners {
+            // Waits for a request being written under the old generation:
+            // at most until that request's deadline, which can outlast
+            // the waiting dial's budget.
+            let mut generation = self.generation.write().unwrap_or_else(|e| e.into_inner());
+            if check.set_owner(owner) {
+                *generation += 1;
+                self.idle.lock().unwrap_or_else(|e| e.into_inner()).clear();
+            }
+        }
+    }
+
+    /// The listener check after a TCP connect (`Check::proven`).
+    fn prove(
+        &self,
+        check: &listener::Check,
+        stream: &TcpStream,
+        before: &listener::Before,
+        late: listener::Late,
+    ) -> Result<(), Failure> {
+        let (Ok(local), Ok(peer)) = (stream.local_addr(), stream.peer_addr()) else {
+            return Err(Failure::Connection);
+        };
+        check
+            .proven(local, peer, before, late)
+            .map_err(|refusal| self.refused(refusal))
+    }
+
+    /// A listener check that passed its deadline is a timeout (one that had
+    /// found a refusal first retires the kept connections), one whose proof
+    /// changed form between its checks is stale; any other refusal leaves
+    /// the listener unverified.
+    fn refused(&self, refusal: listener::Refusal) -> Failure {
+        match refusal {
+            listener::Refusal::Late => Failure::Timeout,
+            listener::Refusal::RefusedLate => {
+                self.retire();
+                Failure::Timeout
+            }
+            listener::Refusal::FormChanged => Failure::Stale,
+            _ => Failure::Unverified,
+        }
+    }
+
+    /// After a dial failed the listener check: the kept connections, idle
+    /// or in use, reach a listener that no longer passes, so none of them
+    /// is written to again.
+    fn retire(&self) {
+        // Waits for a write in progress, as `verified_owner` does.
+        let mut generation = self.generation.write().unwrap_or_else(|e| e.into_inner());
+        *generation += 1;
+        self.idle.lock().unwrap_or_else(|e| e.into_inner()).clear();
+    }
+
+    fn generation(&self) -> u64 {
+        *self.generation.read().unwrap_or_else(|e| e.into_inner())
     }
 
     /// The `Host` header value (Go's `URL.Host`), for same-origin checks.
@@ -442,14 +551,34 @@ impl Transport {
             }
         };
         let dial_deadline = Instant::now() + remaining(DIAL_TIMEOUT)?;
+        let generation = self.generation();
+        let check = self.listeners.as_deref().filter(|_| self.tls.is_none());
+        // The listener check's reads stop once the dial's deadline passed.
+        let late = || Instant::now() >= dial_deadline;
         let socket = match &self.address {
             Address::Tcp { host, port } => {
                 let addresses = resolve(host, *port, dial_deadline, system_lookup)?;
+                // Before the connect; a failure counts only if the connect succeeds,
+                // so a stopped Syncthing stays a refused connection.
+                // A first check the deadline stopped leaves no time to connect
+                // (`connect_tcp` returns `Timeout`).
+                let before = check.map(|check| check.before(&addresses, &late));
                 let stream = connect_tcp(&addresses, dial_deadline)?;
+                if let (Some(check), Some(before)) = (check, &before) {
+                    self.prove(check, &stream, before, &late)?;
+                }
                 let _ = stream.set_nodelay(true);
                 Socket::Tcp(stream)
             }
-            Address::Unix(path) => Socket::Unix(connect_unix(path, dial_deadline)?),
+            Address::Unix(path) => {
+                let stream = connect_unix(path, dial_deadline)?;
+                if let Some(check) = check {
+                    check
+                        .unix(stream.as_fd(), &late)
+                        .map_err(|refusal| self.refused(refusal))?;
+                }
+                Socket::Unix(stream)
+            }
         };
         let stream = match &self.tls {
             None => Stream::Plain(DeadlineStream::new(socket, deadline)),
@@ -485,9 +614,13 @@ impl Transport {
         };
         Ok(Connection {
             reader: BufReader::with_capacity(16 * 1024, stream),
+            generation,
         })
     }
 
+    /// The pool holds only connections of the current generation: `put_idle`
+    /// checks it, and each new generation clears the pool, both under the
+    /// generation's lock.
     fn take_idle(&self, method: &str) -> Option<Connection> {
         let mut idle = self.idle.lock().unwrap_or_else(|e| e.into_inner());
         let now = Instant::now();
@@ -505,8 +638,9 @@ impl Transport {
     }
 
     fn put_idle(&self, connection: Connection) {
+        let generation = self.generation.read().unwrap_or_else(|e| e.into_inner());
         let mut idle = self.idle.lock().unwrap_or_else(|e| e.into_inner());
-        if idle.len() < MAX_IDLE {
+        if idle.len() < MAX_IDLE && connection.generation == *generation {
             idle.push((Instant::now(), connection));
         }
     }
@@ -548,6 +682,9 @@ impl Transport {
         if let Some(connection) = self.take_idle(method) {
             match self.exchange(connection, &message, deadline, max_body) {
                 Ok(response) => return Ok(response),
+                // Retired before the write: nothing was sent, so any method
+                // dials again.
+                Err((Failure::Stale, _)) => {}
                 Err((failure, answered)) => {
                     if answered || method != "GET" || matches!(failure, Failure::Timeout) {
                         return Err(failure);
@@ -555,9 +692,32 @@ impl Transport {
                 }
             }
         }
-        let connection = self.dial(deadline)?;
-        self.exchange(connection, &message, deadline, max_body)
-            .map_err(|(failure, _)| failure)
+        // A new connection whose proof went stale (an owner change during
+        // the dial, or a change of form between its checks) carried nothing:
+        // it is dialed once more.
+        let mut redials = 1;
+        loop {
+            let attempt = self.dial(deadline).and_then(|connection| {
+                self.exchange(connection, &message, deadline, max_body)
+                    .map_err(|(failure, _)| failure)
+            });
+            match attempt {
+                Err(Failure::Stale) if redials > 0 => redials -= 1,
+                // A proof that went stale twice ends unverified, as one that
+                // failed: no kept connection is written to again.
+                Err(Failure::Stale | Failure::Unverified) => {
+                    self.retire();
+                    return Err(Failure::Unverified);
+                }
+                result => return result,
+            }
+        }
+    }
+
+    /// Runs `step` once, just before the next request is written.
+    #[cfg(test)]
+    pub(crate) fn before_next_write(&self, step: impl FnOnce() + Send + 'static) {
+        *self.before_write.lock().unwrap() = Some(Box::new(step));
     }
 
     /// Writes the request and reads the response; the bool is "the server
@@ -574,7 +734,17 @@ impl Transport {
         }
         // Writing the request: the request's deadline (Go: Client.Timeout).
         connection.reader.get_mut().set_deadline(deadline);
+        #[cfg(test)]
+        if let Some(step) = self.before_write.lock().unwrap().take() {
+            step();
+        }
         {
+            // A connection of an earlier generation carries nothing; the
+            // read lock keeps a new generation from starting mid-write.
+            let generation = self.generation.read().unwrap_or_else(|e| e.into_inner());
+            if connection.generation != *generation {
+                return Err((Failure::Stale, false));
+            }
             let stream = connection.reader.get_mut();
             stream
                 .write_all(message)
@@ -903,23 +1073,33 @@ mod tests {
         std::fs::create_dir(&directory).unwrap();
         let path = directory.join("gui.sock");
         // A listener that never accepts, its backlog filled by nonblocking
-        // connects until one fails.
-        let listener = std::os::unix::net::UnixListener::bind(&path).unwrap();
+        // connects until one fails. A backlog of one keeps that to a few
+        // descriptors: thousands (the default backlog) would cross the
+        // descriptor bounds of tests that run beside this one.
+        let address = rustix::net::SocketAddrUnix::new(&path).unwrap();
+        let listener = rustix::net::socket_with(
+            rustix::net::AddressFamily::UNIX,
+            rustix::net::SocketType::STREAM,
+            rustix::net::SocketFlags::CLOEXEC,
+            None,
+        )
+        .unwrap();
+        rustix::net::bind(&listener, &address).unwrap();
+        rustix::net::listen(&listener, 1).unwrap();
         let mut queued = Vec::new();
         loop {
             let socket = rustix::net::socket_with(
                 rustix::net::AddressFamily::UNIX,
                 rustix::net::SocketType::STREAM,
-                rustix::net::SocketFlags::NONBLOCK,
+                rustix::net::SocketFlags::CLOEXEC | rustix::net::SocketFlags::NONBLOCK,
                 None,
             )
             .unwrap();
-            let address = rustix::net::SocketAddrUnix::new(&path).unwrap();
             if rustix::net::connect(&socket, &address).is_err() {
                 break;
             }
             queued.push(socket);
-            assert!(queued.len() < 10_000, "the backlog never filled");
+            assert!(queued.len() < 16, "the backlog never filled");
         }
         let transport = Transport::new(Address::Unix(path.clone().into_os_string()), None);
         let started = Instant::now();
@@ -969,6 +1149,12 @@ mod tests {
         Ok(vec![SocketAddr::from(([127, 0, 0, 9], port))])
     }
 
+    fn many(_: &str, port: u16) -> io::Result<Vec<SocketAddr>> {
+        Ok((1..=200)
+            .map(|n| SocketAddr::from(([127, 0, 0, n], port)))
+            .collect())
+    }
+
     fn unanswered(_: &str, _: u16) -> io::Result<Vec<SocketAddr>> {
         Err(io::ErrorKind::NotFound.into())
     }
@@ -990,6 +1176,9 @@ mod tests {
         let soon = || Instant::now() + Duration::from_secs(1);
         let addresses = resolve("gui.test", 8384, soon(), answered).unwrap();
         assert_eq!(addresses, [SocketAddr::from(([127, 0, 0, 9], 8384))]);
+        // A name with many addresses: the first MAX_ADDRESSES, in order.
+        let addresses = resolve("gui.test", 8384, soon(), many).unwrap();
+        assert_eq!(addresses, many("", 8384).unwrap()[..MAX_ADDRESSES]);
         assert!(matches!(
             resolve("gui.test", 1, soon(), unanswered),
             Err(Failure::Dns)

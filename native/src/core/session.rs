@@ -4,7 +4,7 @@
 
 use std::cell::Cell;
 use std::collections::{BTreeMap, BTreeSet};
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::{Duration, Instant};
 
@@ -32,6 +32,10 @@ pub(super) struct RefreshState {
     superseded: Arc<AtomicBool>,
 }
 
+/// A test's step inside `report_failure`.
+#[cfg(test)]
+type ReportStep = Box<dyn FnOnce(&Session) + Send>;
+
 pub struct Session {
     pub client: Client,
     pub target: systemd::Target,
@@ -41,6 +45,16 @@ pub struct Session {
     /// Ordinary refreshes share one worker slot. Only lifecycle actions can supersede them.
     ordinary_refresh: Mutex<()>,
     refresh: Mutex<RefreshState>,
+    /// Snapshots lifecycle actions published so far (changed under
+    /// `refresh` and `state`).
+    action_results: AtomicU64,
+    /// Failures reported so far (changed under `state`): a refresh that
+    /// began before one holds older observations.
+    failures: AtomicU64,
+    /// Runs in `report_failure` between its read of `action_results` and
+    /// the state lock.
+    #[cfg(test)]
+    pub(super) during_report: Mutex<Option<ReportStep>>,
     /// Serializes actions.
     pub action: Mutex<()>,
     state: Mutex<Published>,
@@ -77,6 +91,10 @@ impl Session {
             executable,
             ordinary_refresh: Mutex::new(()),
             refresh: Mutex::default(),
+            action_results: AtomicU64::new(0),
+            failures: AtomicU64::new(0),
+            #[cfg(test)]
+            during_report: Mutex::new(None),
             action: Mutex::new(()),
             state: Mutex::new(Published::default()),
             config: Mutex::new(config),
@@ -104,23 +122,85 @@ impl Session {
 
     /// Rebuilds the authoritative state; the error is the refresh's own.
     pub fn refresh(&self) -> (Published, Option<client::Error>) {
+        self.refresh_after(None)
+    }
+
+    /// Publishes a failure another request met, as a refresh that met it
+    /// first would, without a request of its own. An unverified listener
+    /// is so shown from the request that found it; a refresh could pass
+    /// over a connection proven earlier.
+    ///
+    /// The connection as that request found it goes to `shown` at once, before
+    /// the refresh: a lifecycle action may hold the refresh state, and one
+    /// that ends without a snapshot of its own leaves this one shown. A
+    /// lifecycle action that published since the failure was met holds the
+    /// newer state, and the failure is not shown.
+    pub fn report_failure(&self, error: client::Error, shown: &dyn Fn(Published)) -> Published {
+        let results = self.action_results.load(Ordering::Acquire);
+        #[cfg(test)]
+        if let Some(step) = lock(&self.during_report).take() {
+            step(self);
+        }
+        let mut connection = Connection {
+            phase: "loading".into(),
+            endpoint: self.client.endpoint().into(),
+            ..Connection::default()
+        };
+        report_connection_error(&mut connection, &error);
+        let now = {
+            // `verify_lifecycle` counts its snapshot under this lock.
+            let mut published = lock(&self.state);
+            if self.action_results.load(Ordering::Acquire) != results {
+                return published.clone();
+            }
+            self.failures.fetch_add(1, Ordering::AcqRel);
+            if published.revision != 0 && published.state.connection != connection {
+                published.state.connection = connection;
+                published.revision += 1;
+            }
+            published.clone()
+        };
+        shown(now);
+        self.refresh_after(Some((error, results))).0
+    }
+
+    /// A refresh; with `observed`, one that starts from a failure met when
+    /// lifecycle actions had published that many snapshots.
+    fn refresh_after(
+        &self,
+        observed: Option<(client::Error, u64)>,
+    ) -> (Published, Option<client::Error>) {
+        let since = observed.as_ref().map(|(_, results)| *results);
         let _ordinary = lock(&self.ordinary_refresh);
+        let failures = self.failures.load(Ordering::Acquire);
         let (mut cache, superseded) = self.begin_refresh();
         let client = self.client.for_refresh(superseded.clone());
-        let (snapshot, error) =
-            self.hydrate(&mut cache, &client, None, Some(&superseded), &|why| {
+        let (snapshot, error) = self.hydrate(
+            &mut cache,
+            &client,
+            observed.map(|(error, _)| error),
+            None,
+            Some(&superseded),
+            &|why| {
                 self.revoke_current(&superseded, why);
-            });
+            },
+        );
         let mut state = lock(&self.refresh);
-        if superseded.load(Ordering::Acquire) {
-            return (self.current(), error);
+        let mut published = lock(&self.state);
+        // An action since the observation published a newer state, or left
+        // the observation's connection shown; a failure reported since this
+        // refresh began is newer than an answer it had (a failure it met
+        // itself is shown).
+        if superseded.load(Ordering::Acquire)
+            || since.is_some_and(|since| since != self.action_results.load(Ordering::Acquire))
+            || (snapshot.connection.online && failures != self.failures.load(Ordering::Acquire))
+        {
+            return (published.clone(), error);
         }
         cache.observation.definition = None;
         state.cache = cache;
-        (
-            Self::publish_locked(&mut lock(&self.state), snapshot),
-            error,
-        )
+        self.share_owner(&state.cache.observation);
+        (Self::publish_locked(&mut published, snapshot), error)
     }
 
     fn begin_refresh(&self) -> (Hydration, Arc<AtomicBool>) {
@@ -152,9 +232,10 @@ impl Session {
         // Only conclusive negative evidence survives an expired verification.
         let revoked = Cell::new(None);
         let inspection = Inspection::until(deadline);
-        let (snapshot, _) = self.hydrate(&mut cache, &client, Some(&inspection), None, &|why| {
-            revoked.set(revoked.get().max(Some(why)));
-        });
+        let (snapshot, _) =
+            self.hydrate(&mut cache, &client, None, Some(&inspection), None, &|why| {
+                revoked.set(revoked.get().max(Some(why)));
+            });
         let mut published = lock(&self.state);
         if inspection.timed_out() {
             if let Some(why) = revoked.get() {
@@ -164,7 +245,18 @@ impl Session {
         }
         let definition = cache.observation.definition.take();
         state.cache = cache;
+        self.share_owner(&state.cache.observation);
+        self.action_results.fetch_add(1, Ordering::AcqRel);
         Some((Self::publish_locked(&mut published, snapshot), definition))
+    }
+
+    /// New connections must then reach a listener this process holds (see
+    /// `listener.rs`). Committed evidence only; a revocation keeps the last
+    /// owner, whose proof ends when it exits.
+    fn share_owner(&self, observation: &systemd::Observation) {
+        if let Some(owner) = observation.listener_owner() {
+            self.client.verified_owner(owner);
+        }
     }
 
     fn revoke_current(&self, superseded: &AtomicBool, why: Revocation) {
@@ -174,10 +266,13 @@ impl Session {
         }
     }
 
+    /// The state as the client shows it now; `observed`, a failure met
+    /// already, stands for the first request's answer.
     fn hydrate(
         &self,
         cache: &mut Hydration,
         client: &Client,
+        observed: Option<client::Error>,
         inspection: Option<&Inspection>,
         superseded: Option<&AtomicBool>,
         revoke: &dyn Fn(Revocation),
@@ -221,13 +316,14 @@ impl Session {
                       observation: &mut systemd::Observation,
                       error: client::Error| {
             report_connection_error(&mut snapshot.connection, &error);
-            if !error.code.is_outage() {
+            if error.code.distrusts() {
                 distrust(observation);
             }
             let (local, _) = probe(observation, false, None);
-            // Once health answered, control through an outage requires the previously
-            // authenticated owner. A stopped or explicitly configured replacement cannot qualify.
-            snapshot.lifecycle = if error.code.is_outage()
+            // Once health answered, control through an outage (or past an unverified
+            // listener) requires the previously authenticated owner. A stopped or
+            // explicitly configured replacement cannot qualify.
+            snapshot.lifecycle = if !error.code.distrusts()
                 && (!snapshot.connection.healthy || observation.has_verified_daemon())
             {
                 local
@@ -236,7 +332,7 @@ impl Session {
             };
             (snapshot, Some(error))
         };
-        if let Err(error) = client.health() {
+        if let Some(error) = observed.map_or_else(|| client.health().err(), Some) {
             cache.version = None;
             return failed(snapshot, observation, error);
         }
@@ -438,6 +534,7 @@ impl Session {
         }
         cache.observation.definition = None;
         refresh.cache = cache;
+        self.share_owner(&refresh.cache.observation);
         let mut published = lock(&self.state);
         if published.state.lifecycle != state {
             published.state.lifecycle = state;
@@ -454,11 +551,12 @@ impl Session {
         published.clone()
     }
 
-    /// Marks the event stream healthy or not.
-    pub fn set_fresh(&self, fresh: bool) -> Published {
+    /// Marks the state stale after a failed event request.
+    pub fn report_stale(&self) -> Published {
         let mut published = lock(&self.state);
-        if published.revision != 0 && published.state.connection.fresh != fresh {
-            published.state.connection.fresh = fresh;
+        self.failures.fetch_add(1, Ordering::AcqRel);
+        if published.revision != 0 && published.state.connection.fresh {
+            published.state.connection.fresh = false;
             published.revision += 1;
         }
         published.clone()
