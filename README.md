@@ -16,13 +16,26 @@ the helper asks it over the session bus).
 
 **Syncthing itself is not bundled.** Install `syncthing` and enable its user
 service, or use the popup's install button. That opens an Omarchy terminal
-that runs `omarchy pkg add syncthing`, then
-`systemctl --user enable --now syncthing.service`. It runs only when you
+that runs `omarchy pkg add syncthing`, then `systemctl --user daemon-reload`,
+checks what systemd loaded for `syncthing.service`, and runs
+`systemctl --user enable --now --no-reload syncthing.service`. It runs only when you
 press it, one install at a time (a lock in `$XDG_RUNTIME_DIR`, which the
-session must set). When Syncthing is missing but `~/.local/bin/syncthing` or
-a user `syncthing.service` is still there, the popup says "Installation
-needs cleanup" and names that file; Install stays off, so the plugin never
-replaces or enables a unit of yours. Disable any other Syncthing shell plugin before enabling this one.
+session must set). When Syncthing is missing but `~/.local/bin/syncthing`,
+a `syncthing.service` unit file, a drop-in for it (`syncthing.service.d/*.conf`
+or `service.d/*.conf`) or an entry in its `syncthing.service.wants/`,
+`.requires/` or `.upholds/` directory is in any directory your user manager
+loads units from (its `UnitPath`), the popup says "Installation needs
+cleanup" and names that file; Install stays off, so the plugin never
+replaces or enables a unit of yours. After the package install, the script
+enables and starts the unit only when systemd loaded exactly the package's
+`/usr/lib/systemd/user/syncthing.service` (owned by the `syncthing` package,
+not generated, no drop-in, no other name) and no drop-in or dependency entry
+has appeared; otherwise it stops and names what is in the way. It checks
+once more after the start, because only your own processes (or root) can
+change these files in between and the tools give no way to pin the checked
+unit; if something changed, it says what and leaves the running service to
+you.
+Disable any other Syncthing shell plugin before enabling this one.
 
 ```sh
 omarchy plugin add https://github.com/foamrider/foamy-syncthing.git --enable
@@ -127,7 +140,29 @@ are one static Rust program with three subcommands:
   Syncthing's own `config.xml` and keeps it to itself: the key never reaches
   QML, process arguments, the environment, logs, snapshots or errors, and it
   is sent only to the selected Syncthing (never on the unauthenticated health
-  check, never across a redirect to another address). It runs the REST and
+  check, never across a redirect to another address). Over HTTPS the pinned
+  certificate proves that Syncthing. Plain HTTP has no such proof, so the
+  core asks the kernel who listens, on every new connection. TCP: the
+  connection must stay on this host (loopback or one of its own
+  addresses), and the sockets listening for that address and port in the
+  socket table (IPv4 or IPv6) whose listener took the connection must
+  belong to you or root, before the connect and after it; a Syncthing on
+  another host therefore needs HTTPS. A `unix://` GUI socket: the process
+  that listens on it (`SO_PEERCRED`) must run as you or root. This much
+  shows only that the listener is yours, not that it is Syncthing: until
+  the core has verified Syncthing's process (the one that holds its data
+  lock), any of your processes listening on that address passes, such as a
+  sandboxed app with host networking, or another program while Syncthing
+  restarts. Once that process is verified, and while it runs, it must hold
+  the listening socket open (TCP, before the connect and after it) or be
+  the process that listens (Unix socket). The core sends nothing on a
+  connection that fails, and stops using the connections it kept open; the
+  popup then says "Syncthing not verified", and Start and Stop work as
+  during an outage. The check reads at most 2 MiB and 16384 sockets of
+  each socket table, and connections that already ended (`TIME_WAIT`)
+  count too: another local user who opens many short connections can push
+  a table past that bound, and until it shrinks the core sends nothing and
+  shows "Syncthing not verified". It runs the REST and
   event-stream calls (loopback or a `unix://` GUI socket, with the GUI
   certificate `https-cert.pem` pinned when TLS is on), the folder actions, and
   `systemctl --user start|stop` for `syncthing.service` only.

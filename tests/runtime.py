@@ -1117,9 +1117,23 @@ ShellRoot {
         expect(function() { return !service.refreshing }, 10000, "plural-key filename summary", function() {
           check(detail && detail.text === "%1 devices",
                 "synced filename matching plural catalog key stays literal: " + JSON.stringify(detail && detail.text))
-          languageChoice.setText("en\n")
-          rewrite(function(state) { delete state.activity })
-          expect(function() { return Kit.FoamyI18n.language === "en" }, 10000, "English restored", openFolders)
+          // The core refused the listener on Syncthing's address: a state of its own.
+          rewrite(function(state) {
+            delete state.activity
+            state.connection = { online: false, phase: "error", error: { code: "unverified", message: "Syncthing endpoint could not be verified" } }
+          })
+          check(service.refresh(), "unverified refresh starts")
+          expect(function() { return !service.online && !service.refreshing }, 10000, "an unverified endpoint", function() {
+            check(title && title.text === "Syncthing er ikke bekreftet" && detail && detail.text === ""
+                  && view.errorText === "Kunne ikke bekrefte hva som lytter på Syncthings adresse, så API-nøkkelen ble ikke sendt",
+                  "the unverified endpoint reads in Norwegian: " + JSON.stringify([title && title.text, detail && detail.text, view.errorText]))
+            rewrite(function(state) { state.connection = { online: true, phase: "online", fresh: true } })
+            check(service.refresh(), "the endpoint is back refresh starts")
+            expect(function() { return service.online && !service.refreshing }, 10000, "the endpoint is back", function() {
+              languageChoice.setText("en\n")
+              expect(function() { return Kit.FoamyI18n.language === "en" }, 10000, "English restored", openFolders)
+            })
+          })
         })
       })
     })
@@ -1950,7 +1964,7 @@ def run_live(host):
             "ExecStart": ["/usr/bin/syncthing", "serve", "--no-browser"],
         }
         defaults = {key: runner.env[key] for key in ("HOME", "XDG_STATE_HOME", "XDG_CONFIG_HOME")}
-        unit_process = core_harness.fake_unit_process(work, binary, unit, defaults)
+        unit_process = core_harness.fake_unit_process(work, binary, unit, defaults, syncthing.listener())
         (work / "paths").write_text(core_harness.PATHS)
         systemctl.write_text(json.dumps(unit))
         for name in ("STCONFDIR", "STHOMEDIR"):

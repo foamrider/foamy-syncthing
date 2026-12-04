@@ -73,6 +73,7 @@ name = "foamy-syncthing-helper"
 version = "0.1.0"
 dependencies = [
  "foamy-helper",
+ "libc",
  "quick-xml",
  "rustix",
  "rustls",

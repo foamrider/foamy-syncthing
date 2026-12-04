@@ -7,11 +7,14 @@
 //! exactly the fields `v` (2), `type`, `id` (1 to 128 bytes, no CR, LF or
 //! NUL, not one of the last 4096 IDs) and, per type, `config`, `action` and
 //! `args`; anything else is fatal.
+//!
+//! The event loop writes its snapshots as it publishes them, also while a
+//! request (a Start or Stop) runs; frames share one lock on standard output.
 
 use std::collections::{HashSet, VecDeque};
 use std::io::{self, Read, Write};
 use std::sync::mpsc::{self, Receiver, SyncSender, TrySendError};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, MutexGuard};
 use std::thread;
 
 use serde::{Deserialize, Serialize};
@@ -108,10 +111,21 @@ struct Request {
 struct Output {
     stdout: io::Stdout,
     last_revision: u64,
+    /// After `end` or `fatal` nothing more is written.
+    closed: bool,
+    /// A failed write of the event loop, for the main loop to end with.
+    failed: Option<String>,
+}
+
+fn lock(output: &Mutex<Output>) -> MutexGuard<'_, Output> {
+    output.lock().unwrap_or_else(|e| e.into_inner())
 }
 
 impl Output {
     fn frame<T: Serialize>(&mut self, value: &T) -> Result<(), String> {
+        if self.closed {
+            return Ok(());
+        }
         let mut encoded = to_json(value).map_err(|e| format!("encode protocol frame: {e}"))?;
         if encoded.len() + 1 > MAX_LINE_BYTES {
             return Err("protocol output exceeds line bound".into());
@@ -162,14 +176,17 @@ impl Output {
             code,
             message,
         });
+        self.closed = true;
     }
 
     fn end(&mut self, reason: &str) -> Result<(), String> {
-        self.frame(&End {
+        let ended = self.frame(&End {
             v: VERSION,
             kind: "end",
             reason,
-        })
+        });
+        self.closed = true;
+        ended
     }
 }
 
@@ -268,30 +285,37 @@ impl RequestIds {
 
 /// The stream; `Err` is the message for standard error (exit status 1).
 pub fn run(session: Arc<Session>, build: &str) -> Result<(), String> {
-    let mut out = Output {
+    let out = Arc::new(Mutex::new(Output {
         stdout: io::stdout(),
         last_revision: 0,
-    };
-    out.frame(&Hello {
+        closed: false,
+        failed: None,
+    }));
+    lock(&out).frame(&Hello {
         v: VERSION,
         kind: "hello",
         build: Build { version: build },
     })?;
     let (initial, _) = session.refresh();
-    out.snapshot(&initial)?;
+    lock(&out).snapshot(&initial)?;
 
     let (sender, receiver): (SyncSender<Message>, Receiver<Message>) = mpsc::sync_channel(2);
     let lines = sender.clone();
     thread::spawn(move || read_lines(lines));
-    let latest: Arc<Mutex<Option<Published>>> = Arc::new(Mutex::new(None));
     {
         let session = Arc::clone(&session);
-        let latest = Arc::clone(&latest);
+        let out = Arc::clone(&out);
         thread::spawn(move || {
             super::events::run(&session, &|published| {
-                *latest.lock().unwrap_or_else(|e| e.into_inner()) = Some(published);
-                // A full queue is fine: the slot is checked after every message.
-                if let Err(TrySendError::Disconnected(_)) = sender.try_send(Message::Update) {}
+                let mut out = lock(&out);
+                if out.failed.is_some() {
+                    return;
+                }
+                if let Err(message) = out.newer(&published) {
+                    out.failed = Some(message);
+                    // A full queue is fine: the slot is checked after every message.
+                    if let Err(TrySendError::Disconnected(_)) = sender.try_send(Message::Update) {}
+                }
             });
         });
     }
@@ -303,30 +327,30 @@ pub fn run(session: Arc<Session>, build: &str) -> Result<(), String> {
         let message = receiver
             .recv()
             .map_err(|_| "protocol input ended".to_string())?;
+        // A write the event loop could not finish ends the stream.
+        if let Some(message) = lock(&out).failed.clone() {
+            return Err(message);
+        }
         match message {
             Message::Update => {}
-            Message::Eof => return out.end("stdin"),
+            Message::Eof => return lock(&out).end("stdin"),
             Message::TooLong => {
-                out.fatal("line_too_large", "protocol input is invalid");
+                lock(&out).fatal("line_too_large", "protocol input is invalid");
                 return Err("bufio.Scanner: token too long".into());
             }
             Message::ReadError => {
-                out.fatal("malformed_jsonl", "protocol input is invalid");
+                lock(&out).fatal("malformed_jsonl", "protocol input is invalid");
                 return Err("protocol input could not be read".into());
             }
-            Message::Line(line) => match handle(&session, &mut out, &mut ids, &line) {
-                Ok(true) => return out.end("shutdown"),
+            Message::Line(line) => match handle(&session, &out, &mut ids, &line) {
+                Ok(true) => return lock(&out).end("shutdown"),
                 Ok(false) => {}
                 Err(Failure::Protocol(message)) => {
-                    out.fatal("protocol_request", &message);
+                    lock(&out).fatal("protocol_request", &message);
                     return Err(message);
                 }
                 Err(Failure::Output(message)) => return Err(message),
             },
-        }
-        let update = latest.lock().unwrap_or_else(|e| e.into_inner()).take();
-        if let Some(published) = update {
-            out.newer(&published)?;
         }
     }
 }
@@ -338,9 +362,10 @@ enum Failure {
     Output(String),
 }
 
+/// Takes the output lock only to write, never across a request.
 fn handle(
     session: &Session,
-    out: &mut Output,
+    out: &Mutex<Output>,
     ids: &mut RequestIds,
     line: &[u8],
 ) -> Result<bool, Failure> {
@@ -361,12 +386,12 @@ fn handle(
                     ActionResult::rejected("invalid_config", "configuration request is invalid")
                 }
             };
-            out.newer(&session.current()).map_err(output)?;
-            out.result(&id, &result).map_err(output)?;
+            lock(out).newer(&session.current()).map_err(output)?;
+            lock(out).result(&id, &result).map_err(output)?;
         }
         "refresh" => {
             let (published, error) = session.refresh();
-            out.newer(&session.current()).map_err(output)?;
+            lock(out).newer(&session.current()).map_err(output)?;
             let result = match error {
                 None => ActionResult::ok(),
                 Some(_) => ActionResult {
@@ -374,7 +399,7 @@ fn handle(
                     ..ActionResult::default()
                 },
             };
-            out.result(&id, &result).map_err(output)?;
+            lock(out).result(&id, &result).map_err(output)?;
         }
         "action" => {
             let arguments = match request.args {
@@ -385,11 +410,11 @@ fn handle(
                 Some(arguments) => session.act(request.action.as_deref().unwrap_or(""), &arguments),
                 None => ActionResult::rejected("invalid_action", "action arguments are invalid"),
             };
-            out.newer(&session.current()).map_err(output)?;
-            out.result(&id, &result).map_err(output)?;
+            lock(out).newer(&session.current()).map_err(output)?;
+            lock(out).result(&id, &result).map_err(output)?;
         }
         "shutdown" => {
-            out.result(&id, &ActionResult::ok()).map_err(output)?;
+            lock(out).result(&id, &ActionResult::ok()).map_err(output)?;
             return Ok(true);
         }
         _ => return Err(Failure::Protocol("request type is unsupported".into())),

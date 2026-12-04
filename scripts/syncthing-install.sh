@@ -3,8 +3,9 @@
 set -euo pipefail
 
 service_name="syncthing.service"
+# The unit file of the official package: the one the install may enable.
+package_unit="/usr/lib/systemd/user/$service_name"
 bin_link="$HOME/.local/bin/syncthing"
-service_file="${XDG_CONFIG_HOME:-$HOME/.config}/systemd/user/$service_name"
 script_path="$(readlink -f -- "$0")"
 
 fail() {
@@ -42,16 +43,55 @@ operation_running() {
   ((code == 75))
 }
 
-# The file that keeps a missing Syncthing from being installed: a leftover
-# command link or user unit (never replaced or enabled by the install).
-blocking_file() {
-  local path
-  for path in "$bin_link" "$service_file"; do
-    if [[ -e $path || -L $path ]]; then
-      printf '%s\n' "$path"
-      return 0
+# The user manager's unit search path, one directory per line. busctl's
+# JSON keeps each path whole; a path with a control character is refused.
+unit_path() {
+  local reply=""
+  # Called in $(…), where errexit is off: return explicitly.
+  reply="$(busctl --user --json=short get-property org.freedesktop.systemd1 \
+    /org/freedesktop/systemd1 org.freedesktop.systemd1.Manager UnitPath 2>/dev/null)" \
+    && jq -er '
+      if .type == "as" and (.data | type) == "array" and (.data | length) > 0
+        and all(.data[]; type == "string" and startswith("/") and (explode | all(. >= 32 and . != 127)))
+      then .data[] else error("invalid UnitPath") end' <<<"$reply" 2>/dev/null \
+    || fail "Could not read the systemd user unit search path" || return
+}
+
+# The first file in a directory the user manager loads units from that
+# changes the unit: a drop-in (<unit>.d/*.conf, and service.d/*.conf, which
+# applies to every service; a unit name without a dash has no other prefix
+# drop-ins) or an entry in a dependency directory (<unit>.wants/,
+# .requires/ and .upholds/, systemd.unit(5)). With "unit", a unit file of
+# its name too.
+unit_file_in_search_path() {
+  local with_unit=${1-} listing="" directory="" path=""
+  local -a directories=() paths=()
+  listing="$(unit_path)" || return
+  mapfile -t directories <<<"$listing"
+  for directory in "${directories[@]}"; do
+    paths=()
+    if [[ $with_unit == unit ]]; then
+      paths+=("$directory/$service_name")
     fi
+    for path in "${paths[@]}" "$directory/$service_name.d"/*.conf "$directory/service.d"/*.conf \
+      "$directory/$service_name".{wants,requires,upholds}/*; do
+      if [[ -e $path || -L $path ]]; then
+        printf '%s\n' "$path"
+        return 0
+      fi
+    done
   done
+}
+
+# The file that keeps a missing Syncthing from being installed: a leftover
+# command link, or a unit file, drop-in or dependency entry for the unit
+# (never replaced or enabled by the install).
+blocking_file() {
+  if [[ -e $bin_link || -L $bin_link ]]; then
+    printf '%s\n' "$bin_link"
+    return 0
+  fi
+  unit_file_in_search_path unit
 }
 
 detect_status() {
@@ -75,7 +115,7 @@ detect_status() {
     state="existing"
     label="Existing installation found: working"
   else
-    blocking="$(blocking_file)"
+    blocking="$(blocking_file)" || return
     if [[ -n $blocking ]]; then
       state="incomplete"
       label="Incomplete installation: non-working"
@@ -98,26 +138,76 @@ detect_status() {
     }'
 }
 
-installation_state() {
-  detect_status | jq -r '.state'
-}
-
 ensure_initial_install() {
-  local state=""
-  state="$(installation_state)"
+  local status="" state="" blocking=""
+  status="$(detect_status)" || return
+  state="$(jq -r '.state' <<<"$status")" || return
+  blocking="$(jq -r '.blocking' <<<"$status")" || return
+  if [[ -n $blocking ]]; then
+    fail "Syncthing must be absent before installing it (state: $state). Remove or move $blocking first."
+    return
+  fi
   [[ $state == missing ]] || fail \
     "Syncthing must be absent before installing it (state: $state)"
+}
+
+# What the user manager loaded for the unit: the package's own unit file
+# under its own name only (an alias brings its own drop-ins and dependency
+# directories), with no drop-in and not generated, and no drop-in or
+# dependency entry in its search path. Anything else is a customization the
+# install does not enable or start. (systemctl show merges dependencies
+# from the unit file, default dependencies and the dependency directories
+# without naming the source, so the directories themselves are checked.)
+# $1 starts each message.
+verify_loaded_unit() {
+  local outcome=$1 show="" line="" load="" fragment="" dropins="" source="" names="" owner="" added=""
+  show="$(systemctl --user show "$service_name" --property=LoadState \
+    --property=FragmentPath --property=DropInPaths --property=SourcePath \
+    --property=Names)" \
+    || fail "Could not inspect $service_name" || return
+  while IFS= read -r line; do
+    case $line in
+      LoadState=*) load="${line#*=}" ;;
+      FragmentPath=*) fragment="${line#*=}" ;;
+      DropInPaths=*) dropins="${line#*=}" ;;
+      SourcePath=*) source="${line#*=}" ;;
+      Names=*) names="${line#*=}" ;;
+    esac
+  done <<<"$show"
+  [[ -z $dropins ]] || fail "$outcome: these drop-ins change it: $dropins" || return
+  [[ -z $source ]] || fail "$outcome: it is generated from $source" || return
+  [[ $load == loaded ]] || fail \
+    "$outcome: its load state is ${load:-unknown}${fragment:+ ($fragment)}" || return
+  [[ $fragment == "$package_unit" ]] || fail \
+    "$outcome: it loads from ${fragment:-no file}, not from $package_unit" || return
+  [[ $names == "$service_name" ]] || fail \
+    "$outcome: other unit names lead to it: ${names:-none}" || return
+  owner="$(pacman -Qqo "$package_unit" 2>/dev/null)" || owner=""
+  [[ $owner == syncthing ]] || fail \
+    "$outcome: $package_unit does not belong to the syncthing package" || return
+  added="$(unit_file_in_search_path)" || return
+  [[ -z $added ]] || fail "$outcome: $added changes it" || return
 }
 
 install_package() {
   ensure_initial_install
   require_command omarchy
+  require_command pacman
 
   step "Installing the official Arch package through Omarchy"
   omarchy pkg add syncthing
-  step "Enabling the Syncthing user service"
+  step "Checking the Syncthing user service"
   systemctl --user daemon-reload
-  systemctl --user enable --now "$service_name"
+  verify_loaded_unit "$service_name was not enabled"
+  step "Enabling the Syncthing user service"
+  # No reload, so a unit file added after the check is not loaded by this
+  # call. That doesn't pin the checked unit: enable reads the unit files
+  # again, and systemd may unload an inactive unit and load it anew. Only
+  # this user's processes (or root) can change these directories, so check
+  # once more once it runs and leave stopping it to the user.
+  systemctl --user enable --now --no-reload "$service_name"
+  step "Checking the Syncthing user service again"
+  verify_loaded_unit "$service_name was enabled and started, but it changed after the check"
 }
 
 run_and_prompt() {

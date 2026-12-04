@@ -187,6 +187,10 @@ test("compact summary preserves unavailable, paused, scanning, error and empty s
   }
   assert.equal(panel.compactSummary(service, []).title, "No shared folders");
   assert.equal(panel.compactSummary({...service, online: false}, [folder]).progress, -1);
+  // The error line explains an unverified endpoint; nothing waits for the service.
+  const unverified = panel.compactSummary({...service, online: false, summaryText: "Syncthing not verified", endpointUnverified: true}, [folder]);
+  assert.deepEqual([unverified.title, unverified.detail], ["Syncthing not verified", ""]);
+  assert.equal(panel.compactSummary({...service, online: false}, [folder]).detail, "Waiting for the local service");
   assert.equal(panel.compactSummary({...service, hasConflicts: true}, [folder]).title, "Needs attention");
   assert.equal(panel.compactSummary({...service, serviceActive: false}, [folder]).title, "Syncing stopped");
   assert.equal(panel.compactFolderState(folder, false, false, false), "Unavailable");

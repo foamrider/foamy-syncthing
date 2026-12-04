@@ -596,7 +596,8 @@ class FolderActionTests(CoreTest):
         core.finish()
 
     def test_actions_need_syncthing_online(self):
-        core = self.core(start=False)
+        # A stopped Syncthing has no listener left, so the daemon holds no copy.
+        core = self.core(start=False, hold_listener=False)
         core.syncthing.close()
         core.start()
         state = core.ready()["state"]
@@ -2107,6 +2108,27 @@ class TlsTests(CoreTest):
         core.request("shutdown", "1")
         core.finish()
 
+    def test_every_new_connection_checks_the_pin_before_the_key_is_sent(self):
+        core = self.core(tls=True, start=False)
+        core.syncthing.close_connections = True
+        core.start()
+        self.assertTrue(core.ready()["state"]["connection"]["online"])
+        # Syncthing now presents another certificate: the event loop's
+        # reconnects and a refresh fail their handshakes before any request.
+        other = fake_syncthing.make_certificate(str(core.home), "other")
+        core.syncthing.tls_context.load_cert_chain(*other)
+        result = core.request("refresh", "1")
+        self.assertEqual(
+            (result["ok"], result.get("error")),
+            (False, {"code": "tls", "message": "Syncthing TLS verification failed"}),
+        )
+        time.sleep(0.5)
+        mark = len(core.syncthing.calls())
+        time.sleep(2.5)
+        self.assertEqual(core.syncthing.calls()[mark:], [])
+        core.request("shutdown", "2")
+        core.finish()
+
     def test_plain_http_to_a_tls_server_fails_cleanly(self):
         core = self.core(tls=True, start=False)
         core.write_config(tls=False, address=core.syncthing.address)
@@ -2215,6 +2237,135 @@ class DeadlineTests(CoreTest):
         self.assert_secret_free(core)
 
 
+UNVERIFIED = {"code": "unverified", "message": "Syncthing endpoint could not be verified"}
+# `controls` of the running unit while its API can't be used (an outage).
+UNAVAILABLE = ("unit-active-api-unavailable", True, False)
+
+
+class ListenerTests(CoreTest):
+    """Plain HTTP on loopback: a request (and with it the API key) goes only
+    on a connection whose listener the kernel's socket table proves
+    (native/src/core/listener.rs). Here the fake closes every connection, so
+    each request connects, and is checked, anew. The cases a test can't make
+    for real (another user's listener, an unreadable table, a listener gone
+    between the checks) are the crate's tests in listener.rs."""
+
+    def test_a_verified_daemon_must_hold_the_listener_of_every_new_connection(self):
+        core = self.core(start=False)
+        core.syncthing.close_connections = True
+        core.start()
+        state = core.ready()["state"]
+        self.assertTrue(state["connection"]["online"], state["connection"])
+        self.assertEqual(controls(state["lifecycle"]), MANAGED)
+        # The verified daemon holds the listener: new connections keep working.
+        polls = lambda: len(core.syncthing.calls("GET", "/rest/events"))  # noqa: E731
+        first = polls()
+        deadline = time.monotonic() + 10
+        while polls() < first + 3 and time.monotonic() < deadline:
+            time.sleep(0.05)
+        self.assertGreaterEqual(polls(), first + 3, "the event loop stopped polling")
+        self.assertTrue(core.request("refresh", "1")["ok"])
+        self.assertTrue(core.latest_state()["connection"]["online"])
+        # It closes its copy, so another process serves the port: no new
+        # connection carries a request. The event loop's next connection
+        # fails the check, and the state says so at once.
+        fixture_worker(core.unit_process, b"drop-listener")
+        state = core.snapshot(lambda s: s["connection"].get("error") == UNVERIFIED, 5, "unverified")["state"]
+        self.assertFalse(state["connection"]["online"])
+        # Nothing answered, so nothing shows another daemon: once the
+        # refresh after it probed the unit, the unit stays under control, as
+        # in an outage, and no external classification is latched.
+        state = core.snapshot(lambda s: s["lifecycle"]["classification"] != "managed", 5, "probed unit")["state"]
+        self.assertEqual(state["connection"].get("error"), UNVERIFIED)
+        self.assertEqual(controls(state["lifecycle"]), UNAVAILABLE)
+        result = core.request("refresh", "2")
+        self.assertEqual((result["ok"], result.get("error")), (False, UNVERIFIED))
+        # An event poll sent before the drop may still be on its way.
+        time.sleep(0.5)
+        mark = len(core.syncthing.calls())
+        # Event retries back off 250 ms, 500 ms, 1 s: three more connections.
+        time.sleep(2.5)
+        self.assertEqual(core.syncthing.calls()[mark:], [])
+        # Once the unit stopped and nothing listens, Start is there again.
+        core.syncthing.close()
+        core.hold_listener = False
+        core.set_systemctl({"ActiveState": "inactive"})
+        core.request("refresh", "3")
+        state = core.latest_state()
+        self.assertEqual(state["connection"]["error"]["code"], "connection", state["connection"])
+        self.assertTrue(state["lifecycle"]["canStart"], state["lifecycle"])
+        core.request("shutdown", "4")
+        core.finish()
+        self.assert_secret_free(core)
+
+    def test_a_failed_check_is_shown_while_a_stop_runs(self):
+        core = self.core(start=False)
+        core.syncthing.close_connections = True
+        gate = core.home / "action-gate"
+        core.set_systemctl({"action_gate": str(gate)})
+        core.start()
+        state = core.ready()["state"]
+        self.assertTrue(state["connection"]["online"], state["connection"])
+        self.assertEqual(controls(state["lifecycle"]), MANAGED)
+        core.send({"v": 2, "type": "action", "id": "1", "action": "lifecycle.stop", "args": {}})
+        stopping = lambda: any(c[:3] == ["systemctl", "--user", "stop"] for c in core.calls())  # noqa: E731
+        deadline = time.monotonic() + 10
+        while not stopping() and time.monotonic() < deadline:
+            time.sleep(0.05)
+        self.assertTrue(stopping(), "the Stop never reached systemctl")
+        # The Stop waits for systemctl. The event loop's next connection
+        # fails the check, and the panel hears of it before the Stop ends.
+        fixture_worker(core.unit_process, b"drop-listener")
+        frame = core.wait_for(
+            lambda f: (
+                f["type"] == "result"
+                or (f["type"] == "snapshot" and f["state"]["connection"].get("error") == UNVERIFIED)
+            ),
+            5,
+            "unverified",
+        )
+        self.assertEqual(frame["type"], "snapshot", frame)
+        self.assertFalse(frame["state"]["connection"]["online"])
+        gate.touch()
+        result = core.wait_for(lambda f: f["type"] == "result" and f.get("id") == "1", 20, "result 1")
+        # The unit stopped; whatever the Stop concluded, the failed check stays shown.
+        self.assertIn("ok", result)
+        self.assertEqual(core.latest_state()["connection"].get("error"), UNVERIFIED)
+        core.request("shutdown", "2")
+        core.finish()
+        self.assert_secret_free(core)
+
+    def test_an_action_that_fails_the_check_shows_it_with_its_result(self):
+        core = self.core(start=False)
+        core.syncthing.close_connections = True
+        core.start()
+        state = core.ready()["state"]
+        self.assertTrue(state["connection"]["online"], state["connection"])
+        core.syncthing.wait_polling()
+        # The event loop's next poll waits, on a connection proven earlier.
+        polling, release = threading.Event(), threading.Event()
+
+        def hold(_, path):
+            if path == "/rest/events" and not release.is_set():
+                polling.set()
+                release.wait(10)
+            return False
+
+        core.syncthing.before_reply = hold
+        self.assertTrue(polling.wait(10), "the event loop stopped polling")
+        fixture_worker(core.unit_process, b"drop-listener")
+        result = core.action("folder.suggest-id", "1")
+        self.assertEqual((result["ok"], result.get("error")), (False, UNVERIFIED))
+        # The state said so before the result.
+        state = core.latest_state()
+        self.assertEqual(state["connection"].get("error"), UNVERIFIED, state["connection"])
+        self.assertFalse(state["connection"]["online"])
+        release.set()
+        core.request("shutdown", "2")
+        core.finish()
+        self.assert_secret_free(core)
+
+
 class UnixSocketTests(CoreTest):
     def test_an_escaped_unix_url_reaches_its_socket(self):
         # unix:///…/gui%20socket is the socket "gui socket" (Go's URL.Path is
@@ -2235,6 +2386,31 @@ class UnixSocketTests(CoreTest):
                 self.assertNotIn("url", state["webUi"])
                 self.assertEqual(core.finish(), 0)
                 self.assert_secret_free(core)
+
+    def test_a_unix_socket_request_goes_only_to_the_verified_daemons_listener(self):
+        # The fixture daemon called listen() last, so the socket's peer
+        # credentials name it (native/src/core/listener.rs).
+        core = self.core(start=False, unix_socket="gui.sock")
+        core.syncthing.close_connections = True
+        core.write_config(address=core.syncthing.address)
+        core.start()
+        state = core.ready()["state"]
+        self.assertTrue(state["connection"]["online"], state["connection"])
+        self.assertEqual(controls(state["lifecycle"]), MANAGED)
+        self.assertTrue(core.request("refresh", "1")["ok"])
+        # Another process listens on it now: no new connection carries a request.
+        core.syncthing.server.socket.listen()
+        result = core.request("refresh", "2")
+        self.assertEqual((result["ok"], result.get("error")), (False, UNVERIFIED))
+        self.assertEqual(controls(core.latest_state()["lifecycle"]), UNAVAILABLE)
+        # An event poll sent before the change may still be on its way.
+        time.sleep(0.5)
+        mark = len(core.syncthing.calls())
+        time.sleep(2.5)
+        self.assertEqual(core.syncthing.calls()[mark:], [])
+        core.request("shutdown", "3")
+        core.finish()
+        self.assert_secret_free(core)
 
 
 class FailureTests(CoreTest):

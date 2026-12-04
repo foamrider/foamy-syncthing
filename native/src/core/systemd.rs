@@ -296,6 +296,14 @@ impl Observation {
         self.verified.is_some()
     }
 
+    /// The verified data lock's owner, for the listener check's strong form.
+    pub fn listener_owner(&self) -> Option<super::listener::Owner> {
+        self.verified.as_ref().map(|known| super::listener::Owner {
+            pid: known.lock.owner,
+            started: known.lock.started,
+        })
+    }
+
     // A reported stop or replacement invalidates the old owner even if the
     // next read expires. Only a fresh API response identifies another daemon.
     fn unit_revocation(&self, properties: &BTreeMap<String, String>) -> Option<Revocation> {
@@ -449,7 +457,7 @@ pub fn probe(
     // across its reply. This evidence is independent of the unit's launch arguments.
     if stopped && let Some(api) = &authenticated {
         if let Err(error) = api.confirm(inspection) {
-            if !error.code.is_outage() {
+            if error.code.distrusts() {
                 invalidate(observation, Revocation::External);
             }
             return (state, Some(error));
@@ -614,7 +622,7 @@ pub fn probe(
             && let Some(before) = candidate.idle_monitor(former.pid, inspection.deadline)
         {
             if let Err(error) = api.confirm(inspection) {
-                if !error.code.is_outage() {
+                if error.code.distrusts() {
                     invalidate(observation, Revocation::External);
                 }
                 return (state, Some(error));
@@ -1335,7 +1343,7 @@ fn lock_path_matches(
 
 // A pinned proc directory can outlive the task. ENOENT and ESRCH on its
 // process records prove disappearance; permission and read limits do not.
-fn disappeared(error: &io::Error) -> bool {
+pub(super) fn disappeared(error: &io::Error) -> bool {
     matches!(
         rustix::io::Errno::from_io_error(error),
         Some(rustix::io::Errno::NOENT | rustix::io::Errno::SRCH)
@@ -1343,12 +1351,12 @@ fn disappeared(error: &io::Error) -> bool {
 }
 
 #[derive(PartialEq)]
-struct ProcessIdentity {
+pub(super) struct ProcessIdentity {
     parent: u32,
-    started: u64,
+    pub(super) started: u64,
 }
 
-fn live_process(dir: &File) -> io::Result<Option<ProcessIdentity>> {
+pub(super) fn live_process(dir: &File) -> io::Result<Option<ProcessIdentity>> {
     let stat = openat(dir, "stat", OFlags::RDONLY | OFlags::CLOEXEC, Mode::empty())?;
     let stat = read_limited_string(File::from(stat), MAX_SHOW_OUTPUT as u64)?;
     // comm can contain spaces and ')'. State, PPid and starttime are fields 3, 4 and 22.

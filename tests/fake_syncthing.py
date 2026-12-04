@@ -197,6 +197,8 @@ class FakeSyncthing:
         self.overrides = {}
         self.down = None
         self.before_reply = None
+        # Close every connection after its reply, so each request connects anew.
+        self.close_connections = False
         self.next_event = 1
         handler = self._handler()
         self.unix = unix
@@ -207,10 +209,13 @@ class FakeSyncthing:
         else:
             self.server = QuietServer(("127.0.0.1", 0), handler)
         self.server.daemon_threads = True
+        # Loading another certificate into it changes it for new connections.
+        self.tls_context = None
         if tls:
             context = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
             context.load_cert_chain(tls[0], tls[1])
             self.server.socket = context.wrap_socket(self.server.socket, server_side=True)
+            self.tls_context = context
         self.port = None if unix else self.server.server_address[1]
         self.thread = threading.Thread(target=self.server.serve_forever, daemon=True)
         self.thread.start()
@@ -218,6 +223,10 @@ class FakeSyncthing:
     def close(self):
         self.server.shutdown()
         self.server.server_close()
+
+    def listener(self):
+        """The listening socket's descriptor."""
+        return self.server.socket.fileno()
 
     @property
     def address(self):
@@ -268,6 +277,9 @@ class FakeSyncthing:
                 self.send_response(status)
                 self.send_header("Content-Type", "application/json")
                 self.send_header("Content-Length", str(len(body)))
+                if fake.close_connections:
+                    self.send_header("Connection", "close")
+                    self.close_connection = True
                 self.end_headers()
                 self.wfile.write(body)
 

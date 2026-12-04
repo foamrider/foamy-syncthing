@@ -75,11 +75,21 @@ pub enum Code {
     Unauthorized,
     Schema,
     Identity,
+    /// The plain-HTTP listener failed the listener check.
+    Unverified,
 }
 
 impl Code {
     pub fn is_outage(self) -> bool {
         matches!(self, Code::Disconnected | Code::Dns | Code::Timeout)
+    }
+
+    /// Whether the error is evidence that the endpoint is not the
+    /// authenticated daemon (which latches the lifecycle as external). Not
+    /// an outage, and not an unverified listener: nothing was sent to it,
+    /// so nothing answered.
+    pub fn distrusts(self) -> bool {
+        !self.is_outage() && self != Code::Unverified
     }
 
     pub fn as_str(self) -> &'static str {
@@ -95,6 +105,7 @@ impl Code {
             Code::Unauthorized => "unauthorized",
             Code::Schema => "schema",
             Code::Identity => "identity",
+            Code::Unverified => "unverified",
         }
     }
 }
@@ -136,6 +147,9 @@ fn transport_error(failure: http::Failure) -> Error {
             Error::new(Code::Disconnected, "could not connect to Syncthing")
         }
         http::Failure::Malformed => Error::new(Code::Connection, "could not connect to Syncthing"),
+        http::Failure::Unverified | http::Failure::Stale => {
+            Error::new(Code::Unverified, "Syncthing endpoint could not be verified")
+        }
     }
 }
 
@@ -427,6 +441,11 @@ impl Client {
 
     pub fn endpoint(&self) -> &str {
         &self.endpoint
+    }
+
+    /// Hands the verified Syncthing process to the listener check.
+    pub fn verified_owner(&self, owner: super::listener::Owner) {
+        self.transport.verified_owner(owner);
     }
 
     fn request<T: DeserializeOwned + Default>(

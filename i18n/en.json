@@ -29,6 +29,8 @@
   "Add folder": "Add folder",
   "Syncthing unavailable": "Syncthing unavailable",
   "Waiting for the local service": "Waiting for the local service",
+  "Syncthing not verified": "Syncthing not verified",
+  "Couldn't verify what is listening on Syncthing's address, so the API key wasn't sent": "Couldn't verify what is listening on Syncthing's address, so the API key wasn't sent",
   "Syncing stopped": "Syncing stopped",
   "Start syncing to reconnect": "Start syncing to reconnect",
   "Needs attention": "Needs attention",
