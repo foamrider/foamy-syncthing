@@ -10,7 +10,9 @@ use std::thread;
 use std::time::{Duration, Instant};
 
 use super::activity::ACTIVITY_CYCLE;
-use super::client::{self, Code, Event};
+#[cfg(test)]
+use super::client::Code;
+use super::client::{self, Event};
 use super::session::Session;
 use super::types::Published;
 
@@ -110,7 +112,7 @@ impl Poll {
             return;
         }
         // A good poll after a failed check (here or in a refresh) refreshes.
-        let mut hydrate = shows_unverified(session);
+        let mut hydrate = session.current().shows_unverified();
         if !events.is_empty() {
             hydrate |= discontinuity(self.cursor, &events) || requires_hydration(&events);
             self.cursor = events.last().map_or(self.cursor, |e| e.id);
@@ -157,16 +159,6 @@ impl Schedule {
     }
 }
 
-/// Whether the published state shows a failed listener check.
-pub(super) fn shows_unverified(session: &Session) -> bool {
-    session
-        .current()
-        .state
-        .connection
-        .error
-        .is_some_and(|shown| shown.code == Code::Unverified.as_str())
-}
-
 /// A failed event request leaves the snapshot stale; the published state
 /// follows the newest observation. A failed listener check is shown from
 /// this request (the transport retired the connections proven earlier), and
@@ -174,12 +166,8 @@ pub(super) fn shows_unverified(session: &Session) -> bool {
 /// the refresh, which may wait for a lifecycle action. A repeat of what is
 /// shown changes nothing (no lifecycle probe). The next good poll refreshes.
 fn report_failure(session: &Session, emit: &dyn Fn(Published), error: &client::Error) {
-    if (error.code == Code::Unverified) != shows_unverified(session) {
-        let shown = |published| emit_latest(emit, published);
-        emit_latest(emit, session.report_failure(error.clone(), &shown));
-    } else {
-        emit_latest(emit, session.report_stale());
-    }
+    let shown = |published| emit_latest(emit, published);
+    emit_latest(emit, session.report_failure(error.clone(), &shown));
 }
 
 fn emit_latest(emit: &dyn Fn(Published), published: Published) {
@@ -418,6 +406,23 @@ mod tests {
         // Then a failed check is shown again.
         report_failure(&session, &|_| {}, &unverified());
         assert_eq!(shown_error(&session).as_deref(), Some("unverified"));
+    }
+
+    #[test]
+    fn a_second_failed_check_leaves_an_intervening_refresh_offline() {
+        let (port, _) = peer(answer);
+        let session = session_for(port);
+        assert!(session.refresh().0.state.connection.online);
+        report_failure(&session, &|_| {}, &unverified());
+        assert_eq!(shown_error(&session).as_deref(), Some("unverified"));
+        // A successful refresh publishes before the new failure locks the state.
+        *session.during_report.lock().unwrap() = Some(Box::new(|session| {
+            assert!(session.refresh().0.state.connection.online);
+        }));
+        report_failure(&session, &|_| {}, &unverified());
+        assert!(session.during_report.lock().unwrap().is_none());
+        assert_eq!(shown_error(&session).as_deref(), Some("unverified"));
+        assert!(!session.current().state.connection.online);
     }
 
     #[test]

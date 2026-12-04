@@ -74,6 +74,16 @@ pub fn public_error(error: &client::Error) -> Error {
     Error::new(error.code.as_str(), bounded_error(&error.message))
 }
 
+impl Published {
+    pub(super) fn shows_unverified(&self) -> bool {
+        self.state
+            .connection
+            .error
+            .as_ref()
+            .is_some_and(|error| error.code == Code::Unverified.as_str())
+    }
+}
+
 impl Session {
     pub fn new(
         client: Client,
@@ -133,8 +143,8 @@ impl Session {
     /// The connection as that request found it goes to `shown` at once, before
     /// the refresh: a lifecycle action may hold the refresh state, and one
     /// that ends without a snapshot of its own leaves this one shown. A
-    /// lifecycle action that published since the failure was met holds the
-    /// newer state, and the failure is not shown.
+    /// lifecycle action that has published since the failure takes precedence;
+    /// its HTTP reads may have finished before the failure.
     pub fn report_failure(&self, error: client::Error, shown: &dyn Fn(Published)) -> Published {
         let results = self.action_results.load(Ordering::Acquire);
         #[cfg(test)]
@@ -154,6 +164,15 @@ impl Session {
                 return published.clone();
             }
             self.failures.fetch_add(1, Ordering::AcqRel);
+            // Decide whether the failure is already shown under the same lock
+            // as its publication. A refresh may have changed the connection.
+            if (error.code == Code::Unverified) == published.shows_unverified() {
+                if published.revision != 0 && published.state.connection.fresh {
+                    published.state.connection.fresh = false;
+                    published.revision += 1;
+                }
+                return published.clone();
+            }
             if published.revision != 0 && published.state.connection != connection {
                 published.state.connection = connection;
                 published.revision += 1;
@@ -547,17 +566,6 @@ impl Session {
         if published.revision == 0 || published.state != snapshot {
             published.revision += 1;
             published.state = snapshot;
-        }
-        published.clone()
-    }
-
-    /// Marks the state stale after a failed event request.
-    pub fn report_stale(&self) -> Published {
-        let mut published = lock(&self.state);
-        self.failures.fetch_add(1, Ordering::AcqRel);
-        if published.revision != 0 && published.state.connection.fresh {
-            published.state.connection.fresh = false;
-            published.revision += 1;
         }
         published.clone()
     }

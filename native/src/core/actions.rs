@@ -14,7 +14,6 @@ use serde::Deserialize;
 use serde_json::Value;
 
 use super::client::{self, Code, FolderDevice};
-use super::events::shows_unverified;
 use super::gocompat::{self, base, clean, eval_symlinks, is_abs, join, paths_overlap, trim_space};
 use super::session::{Session, public_error};
 use super::systemd;
@@ -169,7 +168,7 @@ impl Session {
     /// retired the connections proven earlier) is published first, as the
     /// event loop would, so the state shows it with the result.
     fn failed_request(&self, error: &client::Error) -> ActionResult {
-        if error.code == Code::Unverified && !shows_unverified(self) {
+        if error.code == Code::Unverified {
             self.report_failure(error.clone(), &|_| {});
         }
         failed(error)

@@ -2495,19 +2495,28 @@ mod tests {
 
     #[test]
     fn a_listener_of_the_other_table_proves_nothing_about_a_real_connection() {
-        // Our IPv6-only wildcard listener while the IPv4 port is free.
-        let v6 = rustix::net::socket_with(
-            rustix::net::AddressFamily::INET6,
-            rustix::net::SocketType::STREAM,
-            rustix::net::SocketFlags::CLOEXEC,
-            None,
-        )
-        .unwrap();
+        use rustix::net::{AddressFamily, SocketFlags, SocketType, bind, listen, socket_with};
+
+        let socket =
+            |family| socket_with(family, SocketType::STREAM, SocketFlags::CLOEXEC, None).unwrap();
+        let v6 = socket(AddressFamily::INET6);
         rustix::net::sockopt::set_ipv6_v6only(&v6, true).unwrap();
-        rustix::net::bind(&v6, &SocketAddr::from((Ipv6Addr::UNSPECIFIED, 0))).unwrap();
-        rustix::net::listen(&v6, 8).unwrap();
-        let v6 = TcpListener::from(v6);
-        let port = v6.local_addr().unwrap().port();
+        // Reserve one port in both families. Only the IPv6 socket listens
+        // during the first check; the IPv4 socket starts listening afterward.
+        let (v4, port) = (0..64)
+            .find_map(|_| {
+                let v4 = socket(AddressFamily::INET);
+                bind(&v4, &local(0)).unwrap();
+                let v4 = TcpListener::from(v4);
+                let port = v4.local_addr().unwrap().port();
+                match bind(&v6, &SocketAddr::from((Ipv6Addr::UNSPECIFIED, port))) {
+                    Ok(()) => Some((v4, port)),
+                    Err(rustix::io::Errno::ADDRINUSE) => None,
+                    Err(error) => panic!("bind IPv6 test socket: {error}"),
+                }
+            })
+            .expect("a test port available in both families");
+        listen(&v6, 8).unwrap();
         let check = Check::system();
         let before = check.before(&[local(port)], &on_time);
         assert!(
@@ -2518,7 +2527,7 @@ mod tests {
         );
         // Another listener (here this user's, standing in for another
         // user's) takes the IPv4 connection and closes.
-        let v4 = TcpListener::bind(local(port)).unwrap();
+        listen(&v4, 8).unwrap();
         let client = TcpStream::connect(local(port)).unwrap();
         let (server, _) = v4.accept().unwrap();
         drop(v4);
