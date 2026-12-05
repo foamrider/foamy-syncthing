@@ -244,6 +244,17 @@ class InstallScriptTests(unittest.TestCase):
         self.log.write_text("")
         self.finish(self.start_run())
 
+    def test_lock_probe_error_does_not_report_a_release(self):
+        (self.runtime / "foamy-syncthing-install.lock").touch()
+        probe = self.bin / "flock"
+        probe.unlink()
+        probe.write_text("#!/bin/sh\nexit 71\n")
+        probe.chmod(0o755)
+        result = self.script("status")
+        self.assertNotEqual(result.returncode, 0)
+        self.assertEqual(result.stdout, "")
+        self.assertIn("installer lock", result.stderr)
+
     def test_a_killed_run_frees_the_lock(self):
         run = self.start_run()
         os.killpg(run.pid, signal.SIGKILL)

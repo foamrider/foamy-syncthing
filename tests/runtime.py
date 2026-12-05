@@ -57,6 +57,11 @@ process, reported as a failure until a check succeeds, and the next check
 runs; one still hung when the service goes is stopped with it. In Tokyo
 Night (the host's theme), whose red reads on the hero band's wash but not
 under its glow, the folder problem's hero title reads on both.
+The installer terminal (the real PackageController, a fake status and
+launcher): a lock held when the controller starts (a shell reload) keeps
+Install off and launches nothing, failed or malformed checks change nothing,
+and only a released lock or, for a launched terminal never seen, the deadline
+ends the installation; a lock seen after the deadline is adopted.
 Requires ~/GitHub/Personal/foamy-kit (or FOAMY_KIT)."""
 
 import contextlib
@@ -88,6 +93,18 @@ if [ -n "${FAKE_PROBE_HANG:-}" ] && [ ! -e "$FAKE_PROBE_HANG" ]; then
   sleep 1000 &
   printf '%s\\n' "$!" > "$FAKE_PROBE_HANG"
   wait
+fi
+# The installer scene: status prints the file's text, or fails for "fail";
+# install (the launcher) only leaves its line in the log.
+if [ -n "${FAKE_PROBE_STATUS:-}" ]; then
+  [ "$1" = status ] || exit 0
+  text="$(cat "$FAKE_PROBE_STATUS")"
+  if [ "$text" = fail ]; then
+    echo "status check failed" >&2
+    exit 1
+  fi
+  printf '%s\n' "$text"
+  exit 0
 fi
 # The first status check fails, as a script error would; the file notes it.
 if [ -n "${FAKE_PROBE_FAIL:-}" ] && [ ! -e "$FAKE_PROBE_FAIL" ]; then
@@ -1299,7 +1316,7 @@ ShellRoot {
     probing: false
     helperPath: ""
     onPackageErrorChanged: if (packageError)
-      statusProcess.command = ["echo", '{"state":"missing"}']
+      statusProcess.command = ["echo", '{"state":"missing","operationRunning":false}']
   }
   readonly property string chosen: Quickshell.env("FAKE_PICKER_PATH")
   function check(ok, what) { checks++; if (!ok) console.log("FOAMY FAIL " + what) }
@@ -1666,6 +1683,180 @@ ShellRoot {
 """
 
 
+# The detached installer terminal through the real PackageController, the
+# fake status (PROBE_STATUS) and the fake launcher (its "install" line in
+# PROBE_LOG). A controller created while a valid check reports the
+# installer's lock held (a shell reload during an installation) keeps Install
+# off and launches nothing; failed and malformed checks keep it off; a check
+# that reports the lock released ends the installation. Install launches one
+# terminal; a check that does not yet see the lock keeps it pending until the
+# terminal's lock is seen and released, or until the deadline, after which a
+# late lock is still adopted.
+INSTALLER_SHELL = r"""
+import QtQuick
+import Quickshell
+import Quickshell.Io
+import "harness"
+
+ShellRoot {
+  id: shell
+  property var controller: null
+  property int checks: 0
+  // Each status written bumps writes; a check records the writes it started
+  // after, so settled() is true once a check that read the newest status ended.
+  property int writes: 0
+  property int startedAfter: -1
+  property int doneAfter: -1
+  // What packageError said when packageActionRunning last went false.
+  property var endings: []
+  function check(ok, what) { checks++; if (!ok) console.log("FOAMY FAIL " + what) }
+  function launches() { return probeLog.text().split("\n").filter(function(l) { return l === "install" }).length }
+  function status(state, held) {
+    return JSON.stringify({ state: state, label: "", executable: state === "existing" ? "/usr/bin/syncthing" : "",
+                            blocking: "", operationRunning: held })
+  }
+  function write(text) {
+    statusFile.setText(text)
+    writes++
+  }
+  function settled() { return controller && !controller.refreshing && doneAfter === writes }
+  // Writes `text`, asks for a check and waits until one that read it ended.
+  function probe(text, what, next) {
+    write(text)
+    controller.updateStatus()
+    wait.waitFor(settled, 10000, function(ok) { check(ok, what + ": the check ends"); next() })
+  }
+  function describe() {
+    return JSON.stringify({ state: controller.state, held: controller.operationRunning, canInstall: controller.canInstall,
+                            busy: controller.packageActionRunning, status: controller.packageStatus, error: controller.packageError,
+                            launches: launches() })
+  }
+  function finish() {
+    console.log("FOAMY CHECKS " + checks)
+    console.log("FOAMY DONE")
+    Qt.quit()
+  }
+  FileView { id: probeLog; path: PROBE_LOG; watchChanges: true; printErrors: false; onFileChanged: reload() }
+  FileView { id: statusFile; path: PROBE_STATUS; blockWrites: true; printErrors: false }
+  Connections {
+    target: shell.controller
+    function onRefreshingChanged() {
+      if (shell.controller.refreshing)
+        shell.startedAfter = shell.writes
+      else
+        shell.doneAfter = shell.startedAfter
+    }
+    function onPackageActionRunningChanged() {
+      if (!shell.controller.packageActionRunning)
+        shell.endings = shell.endings.concat([shell.controller.packageError])
+    }
+  }
+  FoamyWait { id: wait }
+  Component.onCompleted: {
+    // A shell reload while the installer terminal holds its lock: the new
+    // controller's first check reports Syncthing missing and the lock held.
+    write(status("missing", true))
+    var component = Qt.createComponent(Qt.resolvedUrl("plugin/service/PackageController.qml"))
+    if (component.status !== Component.Ready) { console.log("FOAMY FAIL load " + component.errorString()); Qt.quit(); return }
+    controller = component.createObject(shell, {
+      helperPath: String(Qt.resolvedUrl("plugin/scripts/syncthing-install.sh")).replace(/^file:\/\//, ""),
+      probeIntervalSeconds: 3600
+    })
+    wait.waitFor(function() { return shell.settled() && controller.state === "missing" }, 20000, function(ok) {
+      check(ok, "the first check after the reload ends: " + shell.describe())
+      check(!controller.canInstall && controller.packageActionRunning, "a held installer lock keeps Install off after a reload: " + shell.describe())
+      controller.install()
+      wait.after(500, function() {
+        check(shell.launches() === 0, "Install during the held lock launches no second terminal: " + shell.describe())
+        heldThroughFailures()
+      })
+    })
+  }
+  function heldThroughFailures() {
+    probe("fail", "a failed check", function() {
+      check(!controller.canInstall && controller.packageActionRunning && controller.packageError === "status check failed",
+            "a failed check keeps the installation: " + shell.describe())
+      probe("{not json", "a malformed check", function() {
+        check(!controller.canInstall && controller.packageActionRunning
+              && controller.packageError === "Could not read Syncthing installation status",
+              "a malformed check keeps the installation: " + shell.describe())
+        probe(JSON.stringify({ state: "missing", operationRunning: "no" }), "a check without a boolean lock", function() {
+          check(!controller.canInstall && controller.packageActionRunning
+                && controller.packageError === "Syncthing installation status is invalid",
+                "a check without a boolean lock keeps the installation: " + shell.describe())
+          shell.controller.applyStatus(shell.status(["missing"], false))
+          check(controller.packageActionRunning && controller.operationRunning, "a non-string state cannot release the lock")
+          probe(shell.status("missing", false), "the lock is released", function() {
+            check(controller.canInstall && !controller.packageActionRunning && controller.packageError === ""
+                  && controller.packageStatus === "Installation terminal closed",
+                  "a released lock ends the adopted installation: " + shell.describe())
+            check(shell.launches() === 0, "nothing launched yet: " + shell.describe())
+            launch()
+          })
+        })
+      })
+    })
+  }
+  function launch() {
+    controller.install()
+    wait.waitFor(function() { return shell.launches() === 1 }, 5000, function(ok) {
+      check(ok && !controller.canInstall && controller.packageActionRunning
+            && controller.packageStatus === "Complete installation in the Omarchy terminal",
+            "Install launches one terminal and waits for it: " + shell.describe())
+      controller.install()
+      wait.after(500, function() {
+        check(shell.launches() === 1, "a second Install while one waits launches nothing: " + shell.describe())
+        probe(shell.status("missing", false), "a check before the terminal holds the lock", function() {
+          check(!controller.canInstall && controller.packageActionRunning,
+                "a check that does not yet see the lock keeps the installation pending: " + shell.describe())
+          probe(shell.status("missing", true), "the terminal holds the lock", function() {
+            check(!controller.canInstall && controller.packageActionRunning, "the terminal's lock is seen: " + shell.describe())
+            probe("fail", "a failed check while the terminal runs", function() {
+              check(!controller.canInstall && controller.packageActionRunning, "a failed check keeps the running installation: " + shell.describe())
+              probe(shell.status("existing", false), "the terminal closes", function() {
+                check(!controller.packageActionRunning && !controller.canInstall && controller.state === "existing"
+                      && controller.packageStatus === "Installation terminal closed" && controller.packageError === "",
+                      "a released lock ends the installation: " + shell.describe())
+                timeout()
+              })
+            })
+          })
+        })
+      })
+    })
+  }
+  function timeout() {
+    probe(shell.status("missing", false), "Syncthing is missing again", function() {
+      check(controller.canInstall, "Install is possible again: " + shell.describe())
+      // Ten polls without the lock end the wait; short polls keep the test fast.
+      controller.operationPollTimer.interval = 100
+      shell.endings = []
+      controller.install()
+      wait.waitFor(function() { return !controller.packageActionRunning }, 10000, function(ok) {
+        check(ok && shell.launches() === 2, "the second launch ends: " + shell.describe())
+        check(JSON.stringify(shell.endings) === JSON.stringify(["The installation terminal did not start"]),
+              "only the deadline ends a terminal that never takes the lock: " + JSON.stringify(shell.endings))
+        // The check started by the tenth tick can still report a held lock.
+        controller.applyStatus(shell.status("missing", true))
+        check(controller.packageActionRunning && controller.packageError === "", "the tenth poll can adopt a late terminal without a launch error")
+        probe(shell.status("missing", false), "a check after the deadline", function() {
+          check(controller.canInstall, "after the deadline Install is possible again: " + shell.describe())
+          probe(shell.status("missing", true), "a late terminal holds the lock", function() {
+            check(!controller.canInstall && controller.packageActionRunning, "a late terminal's lock is adopted: " + shell.describe())
+            probe(shell.status("missing", false), "the late terminal closes", function() {
+              check(controller.canInstall && !controller.packageActionRunning, "the late terminal's release ends it: " + shell.describe())
+              check(shell.launches() === 2, "two terminals launched in all: " + shell.describe())
+              shell.finish()
+            })
+          })
+        })
+      })
+    })
+  }
+}
+"""
+
+
 def prepare(work, real_core=False):
     plugin = work / "plugin"
     shutil.copytree(SOURCE, plugin, ignore=shutil.ignore_patterns(".git", "__pycache__", "preview.png", "target"))
@@ -1838,13 +2029,15 @@ def run(
     name="",
     probe_hang=False,
     probe_fail=False,
+    probe_status=False,
     theme="dark",
 ):
     """snapshot(work): the fake core's state (default: write_snapshot's); env:
     added to the shell's environment; missing_helper: no helper for this CPU;
     probe_hang: the first installation check hangs, and its child process
     must be gone when the run ends; probe_fail: the first installation check
-    fails; theme: the harness theme, a name or a colors.toml path."""
+    fails; probe_status: installation checks print the file PROBE_STATUS
+    names, and the launcher only logs; theme: the harness theme, a name or a colors.toml path."""
     work = Path(tempfile.mkdtemp(prefix=f"foamy-syncthing-runtime-{host}-"))
     bus = None
     try:
@@ -1858,6 +2051,7 @@ def run(
         qml = qml.replace("OPEN_LOG", json.dumps(str(work / "open.log")))
         qml = qml.replace("HANG_PID", json.dumps(str(work / "probe-hang.pid")))
         qml = qml.replace("SNAPSHOT", json.dumps(str(work / "snapshot.json")))
+        qml = qml.replace("PROBE_STATUS", json.dumps(str(work / "probe-status.json")))
         (work / "probe.log").touch()
         (work / "core.log").touch()
         (work / "picker.log").touch()
@@ -1889,6 +2083,8 @@ def run(
             runner.env["FAKE_CORE_EXIT"] = "1"
         if probe_hang:
             runner.env["FAKE_PROBE_HANG"] = str(work / "probe-hang.pid")
+        if probe_status:
+            runner.env["FAKE_PROBE_STATUS"] = str(work / "probe-status.json")
         if probe_fail:
             runner.env["FAKE_PROBE_FAIL"] = str(work / "probe-failed")
         if blocked:
@@ -2032,6 +2228,8 @@ if not run(host, SETTINGS_SHELL, name="settings"):
 if not run(host, HUNG_PROBE_SHELL, probe_hang=True, name="hung probe"):
     status = 1
 if not run(host, HUNG_PROBE_TEARDOWN_SHELL, probe_hang=True, name="hung probe teardown"):
+    status = 1
+if not run(host, INSTALLER_SHELL, probe_status=True, name="installer"):
     status = 1
 if not run_live(host):
     status = 1
