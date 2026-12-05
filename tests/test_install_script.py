@@ -1,8 +1,8 @@
 """scripts/syncthing-install.sh against fake commands in a temporary HOME:
 the operation lock, its runtime directory, the blocking-file report over the
 user manager's unit search path, the check of the loaded unit before it is
-enabled, the refusal to replace an existing Syncthing and the setup
-terminal's argv.
+enabled and again before it is started, the refusal to replace an existing
+Syncthing and the setup terminal's argv.
 
 Nothing here installs anything or opens a terminal: `omarchy`, `systemctl`,
 `busctl`, `pacman` and `uwsm-app` are logging fakes, and PATH holds only them
@@ -42,12 +42,25 @@ case "${0##*/}" in
   systemctl)
     # What the manager loaded for the unit (systemctl --user show).
     if [ "$2" = show ]; then /usr/bin/cat "$TEST_SHOW"; fi
-    # A change that lands while the unit is enabled and started.
+    # What it loads once the unit is enabled (default.target wants it), and
+    # a change that lands while the unit is enabled for this session
+    # (--runtime) or for later logins.
     if [ "$2" = enable ]; then
-      [ -z "${TEST_SHOW_AFTER_ENABLE:-}" ] || /usr/bin/cp "$TEST_SHOW_AFTER_ENABLE" "$TEST_SHOW"
-      if [ -n "${TEST_ADD_ON_ENABLE:-}" ]; then
-        /usr/bin/mkdir -p "${TEST_ADD_ON_ENABLE%/*}"
-        /usr/bin/ln -s /usr/lib/systemd/user/helper.service "$TEST_ADD_ON_ENABLE"
+      [ "$3" != --runtime ] || /usr/bin/cp "$TEST_SHOW_AFTER_ENABLE" "$TEST_SHOW"
+      added="${TEST_ADD_ON_ENABLE:-}"
+      [ "$3" = --runtime ] || added="${TEST_ADD_ON_PERSISTENT_ENABLE:-}"
+      if [ -n "$added" ]; then
+        /usr/bin/mkdir -p "${added%/*}"
+        /usr/bin/ln -s /usr/lib/systemd/user/helper.service "$added"
+      fi
+    fi
+    # A start that fails, or a change that lands once the unit runs.
+    if [ "$2" = start ]; then
+      [ -z "${TEST_START_FAILS:-}" ] || exit 1
+      if [ -n "${TEST_SHOW_AFTER_START:-}" ]; then
+        /usr/bin/cp "$TEST_SHOW_AFTER_START" "$TEST_SHOW"
+      else
+        printf '%s\\n' ActiveState=active SubState=running >> "$TEST_SHOW"
       fi
     fi
     ;;
@@ -61,12 +74,26 @@ LOADED = {
     "DropInPaths": "",
     "SourcePath": "",
     "Names": "syncthing.service",
+    "NeedDaemonReload": "no",
+    "WantedBy": "",
 }
+# The same unit once it is enabled and the manager reloaded.
+ENABLED = dict(LOADED, WantedBy="default.target")
 SHOW = (
     "systemctl --user show syncthing.service --property=LoadState --property=FragmentPath "
-    "--property=DropInPaths --property=SourcePath --property=Names"
+    "--property=DropInPaths --property=SourcePath --property=Names --property=NeedDaemonReload "
+    "--property=WantedBy --property=ActiveState --property=SubState"
 )
-ENABLE = "systemctl --user enable --now --no-reload syncthing.service"
+RELOAD = "systemctl --user daemon-reload"
+# For this session only ($XDG_RUNTIME_DIR), then for later logins.
+ENABLE_RUNTIME = "systemctl --user enable --runtime --no-reload syncthing.service"
+ENABLE = "systemctl --user enable --no-reload syncthing.service"
+START = "systemctl --user start syncthing.service"
+
+
+def starts(calls):
+    """The calls that start a unit (a start, or an enable with --now)."""
+    return [call for call in calls if call.startswith("systemctl") and (" start" in call or "--now" in call)]
 
 
 def wait_until(condition, timeout=10):
@@ -120,6 +147,8 @@ class InstallScriptTests(unittest.TestCase):
         self.unit_path.write_text(json.dumps({"type": "as", "data": [str(d) for d in self.unit_dirs]}))
         self.show = self.base / "show.txt"
         self.loaded(**LOADED)
+        self.show_enabled = self.base / "show-enabled.txt"
+        self.loaded(self.show_enabled, **ENABLED)
         self.env = {
             "HOME": str(self.home),
             "PATH": str(self.bin),
@@ -128,6 +157,7 @@ class InstallScriptTests(unittest.TestCase):
             "TEST_GATE": str(self.gate),
             "TEST_UNIT_PATH": str(self.unit_path),
             "TEST_SHOW": str(self.show),
+            "TEST_SHOW_AFTER_ENABLE": str(self.show_enabled),
             "LANG": "C.UTF-8",
         }
         self.processes = []
@@ -136,14 +166,14 @@ class InstallScriptTests(unittest.TestCase):
         for process in self.processes:
             if process.poll() is None:
                 os.killpg(process.pid, signal.SIGKILL)
-                process.wait()
+            process.communicate()
 
     def calls(self):
         return self.log.read_text().splitlines()
 
     def loaded(self, path=None, **properties):
         """What the fake manager shows for the unit after daemon-reload (in
-        `path`, what it shows once the unit is enabled)."""
+        `path`, what it shows at a later step)."""
         (path or self.show).write_text("".join(f"{key}={value}\n" for key, value in properties.items()))
 
     def script(self, *args, env=None, stdin=""):
@@ -180,7 +210,7 @@ class InstallScriptTests(unittest.TestCase):
 
     def finish(self, process):
         self.gate.unlink()
-        self.assertTrue(wait_until(lambda: ENABLE in self.calls()))
+        self.assertTrue(wait_until(lambda: START in self.calls()))
         output, error = process.communicate("\n", timeout=20)
         self.assertEqual(process.returncode, 0, error)
         self.assertIn("completed successfully", output)
@@ -251,7 +281,7 @@ class InstallScriptTests(unittest.TestCase):
         self.log.write_text("")
         result = self.script("run", "install-package", stdin="\n")
         self.assertNotEqual(result.returncode, 0)
-        self.assertIn(f"state: incomplete). Remove or move {unit} first.", result.stderr)
+        self.assertIn(f"state: incomplete). Inspect {unit}.", result.stderr)
         self.assertNotIn("omarchy pkg add syncthing", self.calls())
         self.assertFalse([call for call in self.calls() if call.startswith("systemctl")], self.calls())
         unit.unlink()
@@ -282,9 +312,9 @@ class InstallScriptTests(unittest.TestCase):
                     self.assertEqual((status["state"], status["blocking"]), ("incomplete", str(path)))
                     result = self.script("run", "install-package", stdin="\n")
                     self.assertNotEqual(result.returncode, 0)
-                    self.assertIn(f"Remove or move {path} first.", result.stderr)
+                    self.assertIn(f"Inspect {path}.", result.stderr)
                     self.assertNotIn("omarchy pkg add syncthing", self.calls())
-                    self.assertNotIn(ENABLE, self.calls())
+                    self.assertFalse([c for c in self.calls() if " enable" in c or " start" in c], self.calls())
                     path.unlink()
         # Other files there are not drop-ins: systemd reads only *.conf. Empty
         # dependency directories add nothing.
@@ -314,7 +344,7 @@ class InstallScriptTests(unittest.TestCase):
                     self.assertNotEqual(run.returncode, 0, output)
                     self.assertIn(f"syncthing.service was not enabled: {path} changes it", error)
                     self.assertIn("systemctl --user daemon-reload", self.calls())
-                    self.assertNotIn(ENABLE, self.calls())
+                    self.assertFalse([c for c in self.calls() if " enable" in c or " start" in c], self.calls())
                     path.unlink()
 
     def test_without_the_unit_search_path_nothing_is_installed(self):
@@ -337,20 +367,29 @@ class InstallScriptTests(unittest.TestCase):
                 self.assertIn("Could not read the systemd user unit search path", result.stderr)
                 self.assertNotIn("omarchy pkg add syncthing", self.calls())
 
-    def test_a_clean_install_checks_the_loaded_unit_before_enabling_it(self):
+    def test_a_clean_install_checks_the_loaded_unit_before_enabling_and_before_starting_it(self):
         self.finish(self.start_run())
         calls = self.calls()
         expected = [
             "omarchy pkg add syncthing",
-            "systemctl --user daemon-reload",
+            RELOAD,
+            SHOW,
+            f"pacman -Qqo {PACKAGE_UNIT}",
+            ENABLE_RUNTIME,
+            RELOAD,
+            SHOW,
+            f"pacman -Qqo {PACKAGE_UNIT}",
+            START,
             SHOW,
             f"pacman -Qqo {PACKAGE_UNIT}",
             ENABLE,
             SHOW,
             f"pacman -Qqo {PACKAGE_UNIT}",
         ]
-        self.assertEqual([call for call in calls if call in expected], expected)
+        self.assertEqual([call for call in calls if call.startswith(("omarchy", "systemctl", "pacman"))], expected)
         self.assertTrue(calls[0].startswith("busctl --user --json=short get-property"), calls)
+        # Only the start starts the unit; the enables that read the unit files again don't.
+        self.assertEqual(starts(calls), [START])
 
     def test_only_the_packages_own_unit_without_drop_ins_is_enabled(self):
         custom = self.home / ".config/systemd/user/syncthing.service"
@@ -378,6 +417,12 @@ class InstallScriptTests(unittest.TestCase):
             ),
             ("no unit", dict(LOADED, LoadState="not-found", FragmentPath=""), "syncthing", "load state is not-found"),
             (
+                "a unit file changed after the reload",
+                dict(LOADED, NeedDaemonReload="yes"),
+                "syncthing",
+                "its files changed on disk after systemd loaded it",
+            ),
+            (
                 "an alias",
                 dict(LOADED, Names="syncthing.service sync.service"),
                 "syncthing",
@@ -395,35 +440,112 @@ class InstallScriptTests(unittest.TestCase):
                 self.assertIn("systemctl --user daemon-reload", self.calls())
                 self.assertFalse([call for call in self.calls() if " enable" in call or " start" in call], self.calls())
 
-    def test_a_change_after_the_check_is_reported_once_the_unit_runs(self):
-        after = self.base / "show-after.txt"
+    def test_a_change_while_the_unit_is_enabled_keeps_it_stopped_and_not_enabled_for_later_logins(self):
+        # Enable reads the unit files again; what it loads is checked before
+        # anything starts, and before anything starts it at a later login.
+        custom = self.home / ".config/systemd/user/syncthing.service"
         wanted = self.home / ".config/systemd/user/syncthing.service.wants/helper.service"
         dropin = "/etc/systemd/user/syncthing.service.d/override.conf"
-        for name, extra, message in (
+        for name, enabled, extra, message in (
+            ("a drop-in systemd loaded", dict(ENABLED, DropInPaths=dropin), {}, f"these drop-ins change it: {dropin}"),
+            ("another unit file", dict(ENABLED, FragmentPath=str(custom)), {}, f"it loads from {custom}"),
+            ("an alias", dict(ENABLED, Names="syncthing.service sync.service"), {}, "other unit names lead to it"),
             (
-                "a drop-in systemd loaded",
-                {"TEST_SHOW_AFTER_ENABLE": str(after)},
-                f"these drop-ins change it: {dropin}",
+                "a unit file changed after the reload",
+                dict(ENABLED, NeedDaemonReload="yes"),
+                {},
+                "its files changed on disk after systemd loaded it",
             ),
-            ("a dependency entry", {"TEST_ADD_ON_ENABLE": str(wanted)}, f"{wanted} changes it"),
+            # Enabled from other [Install] lines: nothing keeps the checked
+            # unit loaded, so a start could load the files again.
+            (
+                "a unit default.target doesn't want",
+                dict(ENABLED, WantedBy="other.target"),
+                {},
+                "default.target does not want it (wanted by: other.target)",
+            ),
+            (
+                "a unit nothing wants",
+                dict(ENABLED, WantedBy=""),
+                {},
+                "default.target does not want it (wanted by: nothing)",
+            ),
+            ("a dependency entry", ENABLED, {"TEST_ADD_ON_ENABLE": str(wanted)}, f"{wanted} changes it"),
         ):
             with self.subTest(name):
                 self.log.write_text("")
                 self.loaded(**LOADED)
-                self.loaded(after, **dict(LOADED, DropInPaths=dropin))
+                self.loaded(self.show_enabled, **enabled)
                 result = self.script("run", "install-package", env=dict(self.env, **extra), stdin="\n")
                 self.assertNotEqual(result.returncode, 0)
                 self.assertIn(
-                    f"syncthing.service was enabled and started, but it changed after the check: {message}",
+                    f"syncthing.service was not started. Its enable link is session-only; later logins are unchanged: {message}",
                     result.stderr,
                 )
                 calls = self.calls()
-                self.assertEqual(calls.count(SHOW), 2, calls)
-                self.assertIn(ENABLE, calls)
-                # The user decides about the running unit.
+                self.assertIn(ENABLE_RUNTIME, calls)
+                self.assertEqual(calls.count(RELOAD), 2, calls)
+                self.assertEqual(starts(calls), [], calls)
+                # Only the session's entry exists: no enable for later logins.
+                self.assertEqual([c for c in calls if " enable" in c], [ENABLE_RUNTIME], calls)
+                # Nothing to undo: no stop or disable.
                 self.assertFalse([c for c in calls if " stop" in c or " disable" in c], calls)
                 if wanted.is_symlink():
                     wanted.unlink()
+
+    def test_a_change_after_the_start_is_reported_and_the_unit_not_enabled_for_later_logins(self):
+        after = self.base / "show-after-start.txt"
+        dropin = "/etc/systemd/user/syncthing.service.d/override.conf"
+        self.loaded(after, **dict(ENABLED, DropInPaths=dropin))
+        result = self.script("run", "install-package", env=dict(self.env, TEST_SHOW_AFTER_START=str(after)), stdin="\n")
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn(
+            "syncthing.service was started for this session, but not enabled for later logins: "
+            f"it changed after the check: these drop-ins change it: {dropin}",
+            result.stderr,
+        )
+        calls = self.calls()
+        self.assertEqual(calls.count(SHOW), 3, calls)
+        self.assertEqual(starts(calls), [START])
+        self.assertNotIn(ENABLE, calls)
+        # The running unit is the user's to stop.
+        self.assertFalse([c for c in calls if " stop" in c or " disable" in c], calls)
+
+    def test_a_change_while_the_unit_is_enabled_for_later_logins_is_reported(self):
+        wanted = self.home / ".config/systemd/user/syncthing.service.wants/helper.service"
+        result = self.script(
+            "run", "install-package", env=dict(self.env, TEST_ADD_ON_PERSISTENT_ENABLE=str(wanted)), stdin="\n"
+        )
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn(
+            f"syncthing.service was started and enabled, but it changed after the check: {wanted} changes it",
+            result.stderr,
+        )
+        calls = self.calls()
+        # The check after the enable for later logins found it, after the start.
+        self.assertLess(calls.index(START), calls.index(ENABLE), calls)
+        self.assertEqual(calls[calls.index(ENABLE) + 1], SHOW, calls)
+        self.assertFalse([c for c in calls if " stop" in c or " disable" in c], calls)
+
+    def test_stopped_after_start_is_not_enabled_for_future_logins(self):
+        after = self.base / "after-start.txt"
+        self.loaded(after, **dict(ENABLED, ActiveState="activating", SubState="auto-restart"))
+        result = self.script("run", "install-package", env=dict(self.env, TEST_SHOW_AFTER_START=str(after)), stdin="\n")
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn("activating/auto-restart", result.stderr)
+        self.assertIn("not enabled for later logins", result.stderr)
+        self.assertNotIn(ENABLE, self.calls())
+
+    def test_a_failed_start_fails_the_install(self):
+        result = self.script("run", "install-package", env=dict(self.env, TEST_START_FAILS="1"), stdin="\n")
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn("The operation failed", result.stderr)
+        self.assertNotIn("completed successfully", result.stdout)
+        calls = self.calls()
+        self.assertEqual(calls[-1], START, calls)
+        # No check runs after a failed start, and nothing enables it for later logins.
+        self.assertEqual(calls.count(SHOW), 2, calls)
+        self.assertNotIn(ENABLE, calls)
 
     def test_an_existing_syncthing_is_reported_and_never_reinstalled(self):
         installed = self.base / "opt/syncthing"

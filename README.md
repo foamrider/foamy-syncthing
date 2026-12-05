@@ -14,27 +14,24 @@ folder uses `uwsm-app` and `xdg-open`. **Choose an existing directory** opens
 the desktop's folder chooser through xdg-desktop-portal (standard on Omarchy;
 the helper asks it over the session bus).
 
-**Syncthing itself is not bundled.** Install `syncthing` and enable its user
-service, or use the popup's install button. That opens an Omarchy terminal
-that runs `omarchy pkg add syncthing`, then `systemctl --user daemon-reload`,
-checks what systemd loaded for `syncthing.service`, and runs
-`systemctl --user enable --now --no-reload syncthing.service`. It runs only when you
-press it, one install at a time (a lock in `$XDG_RUNTIME_DIR`, which the
-session must set). When Syncthing is missing but `~/.local/bin/syncthing`,
-a `syncthing.service` unit file, a drop-in for it (`syncthing.service.d/*.conf`
-or `service.d/*.conf`) or an entry in its `syncthing.service.wants/`,
-`.requires/` or `.upholds/` directory is in any directory your user manager
-loads units from (its `UnitPath`), the popup says "Installation needs
-cleanup" and names that file; Install stays off, so the plugin never
-replaces or enables a unit of yours. After the package install, the script
-enables and starts the unit only when systemd loaded exactly the package's
-`/usr/lib/systemd/user/syncthing.service` (owned by the `syncthing` package,
-not generated, no drop-in, no other name) and no drop-in or dependency entry
-has appeared; otherwise it stops and names what is in the way. It checks
-once more after the start, because only your own processes (or root) can
-change these files in between and the tools give no way to pin the checked
-unit; if something changed, it says what and leaves the running service to
-you.
+Install the Arch `syncthing` package and enable its user service, or select
+**Install** in the popup. The button opens a terminal and runs
+`omarchy pkg add syncthing`. One install can run at a time.
+
+If the popup says **Installation needs cleanup**, it names the file to
+inspect. The installer checks for a local Syncthing executable, a custom
+unit, drop-ins and added dependencies throughout systemd’s user unit search
+path. After installing the package, it checks that systemd loaded the
+package-owned `/usr/lib/systemd/user/syncthing.service` under its own name
+and that its definition is current.
+
+The installer enables the service for this session, reloads systemd, and
+checks the loaded unit again before starting it. It enables startup at
+future logins once the running unit passes that check. If a check fails,
+the terminal shows what changed and how far setup got. Review the named
+customization. When the service definition is the one you intend to run,
+you can finish setup with `systemctl --user enable --now syncthing.service`.
+
 Disable any other Syncthing shell plugin before enabling this one.
 
 ```sh
