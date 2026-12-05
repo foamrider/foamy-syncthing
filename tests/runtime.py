@@ -256,10 +256,10 @@ ShellRoot {
     check(onTab(0), "Up comes back to the tab row, on the open tab")
     view.moveRequested(1, 0)
     check(onTab(1) && view.tab === "folders", "→ moves to Devices without opening it: " + view.tab)
-    view.activateRequested()
+    view.activateRequested(Qt.NoModifier)
     check(view.tab === "devices" && view.rowCount === 2, "Enter opens Devices: " + view.tab)
     view.moveRequested(-1, 0)
-    view.activateRequested()
+    view.activateRequested(Qt.NoModifier)
     check(onTab(0) && view.tab === "folders", "← and Enter open Folders again: " + view.tab)
     view.moveRequested(0, 1)
     if (tabs)
@@ -1902,7 +1902,9 @@ def run(
         # Any QML warning from the plugin's own files fails the run too.
         warnings = [line for line in lines if "WARN" in line and "/plugin/" in line and "/plugin/kit/" not in line]
         checks = [line.split("FOAMY CHECKS")[1].strip() for line in lines if "FOAMY CHECKS" in line]
-        label = f"{host}{' crash' if crash else ''}{' blocked' if blocked else ''}{' ' + name if name else ''}"
+        label = (
+            f"{runner.host_name}{' crash' if crash else ''}{' blocked' if blocked else ''}{' ' + name if name else ''}"
+        )
         left = bus.survivors()
         if left:
             warnings.append(f"FOAMY FAIL the folder chooser's helper outlived the run (pid {left})")
@@ -1981,7 +1983,7 @@ def run_live(host):
         warnings = [line for line in lines if "WARN" in line and "/plugin/" in line and "/plugin/kit/" not in line]
         warnings += [f"FOAMY FAIL host command ran: {line}" for line in runner.host_commands()]
         checks = [line.split("FOAMY CHECKS")[1].strip() for line in lines if "FOAMY CHECKS" in line]
-        label = f"{host} live"
+        label = f"{runner.host_name} live"
         if runner.ok and not warnings:
             print(f"{label}: runtime passed ({checks[0] if checks else '?'} checks)")
             runner.cleanup()
