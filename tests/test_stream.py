@@ -12,6 +12,7 @@ import sys
 import threading
 import time
 import unittest
+from contextlib import contextmanager
 from pathlib import Path
 from urllib.parse import parse_qs, quote, urlsplit
 
@@ -1199,11 +1200,38 @@ class LifecycleTests(CoreTest):
         core.syncthing.down = lambda: core.systemctl_state()["ActiveState"] == "inactive"
         self.assertTrue(core.action("lifecycle.start", "restart")["ok"])
 
+    @contextmanager
+    def managed_core_with_pending_poll(self, unit=None):
+        core = self.core(start=False, systemctl=unit, flags=[*PLUGIN_FLAGS, "--probe-interval-seconds", "3600"])
+        pending, release = threading.Event(), threading.Event()
+
+        def hold_poll(handler, path):
+            if path != "/rest/events":
+                return False
+            # The body uses the long-poll deadline once headers have arrived.
+            handler.send_response(200)
+            handler.send_header("Content-Length", "2")
+            handler.end_headers()
+            pending.set()
+            release.wait()
+            handler.wfile.write(b"[]")
+            return True
+
+        # An event failure can mark a snapshot stale or start its own unit inspection.
+        # Keep one poll in flight so the explicit requests drive the ownership transitions.
+        core.syncthing.before_reply = hold_poll
+        try:
+            core.start()
+            self.assertEqual(controls(core.ready()["state"]["lifecycle"]), MANAGED)
+            self.assertTrue(pending.wait(5), "the core did not request events")
+            core.syncthing.before_reply = None
+            yield core
+        finally:
+            release.set()
+
     def test_external_lock_owner_after_monitor_worker_exit(self):
         for reaped, disable_unit in ((False, False), (True, False), (True, True)):
-            with self.subTest(reaped=reaped, disable_unit=disable_unit):
-                core = self.core(flags=[*PLUGIN_FLAGS, "--probe-interval-seconds", "3600"])
-                self.assertEqual(controls(core.ready()["state"]["lifecycle"]), MANAGED)
+            with self.subTest(reaped=reaped, disable_unit=disable_unit), self.managed_core_with_pending_poll() as core:
                 fixture_worker(core.unit_process, b"exit")
                 if reaped:
                     fixture_worker(core.unit_process, b"reap")
@@ -1326,10 +1354,11 @@ class LifecycleTests(CoreTest):
             ("activating", True, True, True),
             ("activating", True, True, False),
         ):
-            with self.subTest(mode=mode, remove_lock=remove_lock, reaped=reaped, expire=expire):
-                unit = {"ExecStart": ["/usr/bin/syncthing", "serve", "--no-restart"]} if mode == "direct" else {}
-                core = self.core(systemctl=unit, flags=[*PLUGIN_FLAGS, "--probe-interval-seconds", "3600"])
-                self.assertEqual(controls(core.ready()["state"]["lifecycle"]), MANAGED)
+            unit = {"ExecStart": ["/usr/bin/syncthing", "serve", "--no-restart"]} if mode == "direct" else {}
+            with (
+                self.subTest(mode=mode, remove_lock=remove_lock, reaped=reaped, expire=expire),
+                self.managed_core_with_pending_poll(unit) as core,
+            ):
                 unit = core.systemctl_state()
                 process = core.unit_process
                 if remove_lock:
