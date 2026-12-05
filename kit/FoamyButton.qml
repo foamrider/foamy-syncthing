@@ -1,4 +1,4 @@
-// foamy-kit 0.18.0 e203e4a1f8399e4c61d4c27bad5518d0bd53716da87319b9584122640ab74f21 — do not edit; change foamy-kit and run sync
+// foamy-kit 0.18.1 4cdc6178a4b29fabf2e4f60ad3e84d73b9c4b281899c5b6440a848a78e929dbe — do not edit; change foamy-kit and run sync
 import QtQuick
 import qs.Commons as Commons
 import qs.Ui
@@ -21,8 +21,7 @@ import "FoamyText.js" as FoamyText
 // page) set `focusable: true` to join the Tab chain (focus ring in the
 // accent; a primary's, as its keys' border, in the text or the background
 // colour, whichever reads better on the fill inside it). Enter/Space
-// activate. `busy` spins the icon (or shows a spinner
-// glyph when there is none) and keeps the button inert; actionEnabled: false
+// activate. `busy` shows the loading glyph and keeps the button inert; actionEnabled: false
 // keeps it visible but inert; enabled: false greys it out.
 // `cursorByKeys: cursor.byKeys` draws the keys' cursor: the 1 px border in
 // the accent (a primary: the text or the background colour, whichever
@@ -235,22 +234,14 @@ Rectangle {
     id: content
     anchors.centerIn: parent
     spacing: FoamyStyle.gap
-    FoamyIcon {
-      id: icon
+    FoamyBusyIcon {
       visible: root.iconName !== "" || root.busy
-      name: root.busy && root.iconName === "" ? "refresh-cw" : root.iconName
+      idleName: root.iconName
+      spinning: root.busy
       width: FoamyStyle.iconSize
       height: width
       color: root.foreground
       anchors.verticalCenter: parent.verticalCenter
-      RotationAnimation on rotation {
-        running: root.busy && root.visible && !FoamyMotion.reduceMotion
-        from: 0
-        to: 360
-        duration: FoamyMotion.spin
-        loops: Animation.Infinite
-        onStopped: icon.rotation = 0
-      }
     }
     Text {
       visible: root.text !== ""

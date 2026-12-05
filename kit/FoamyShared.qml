@@ -1,5 +1,5 @@
 pragma Singleton
-// foamy-kit 0.18.0 5c1689028465d05e3d0775ce50cf4352522be3fa5d796269977ae42bac4b64d2 — do not edit; change foamy-kit and run sync
+// foamy-kit 0.18.1 5c1689028465d05e3d0775ce50cf4352522be3fa5d796269977ae42bac4b64d2 — do not edit; change foamy-kit and run sync
 import QtQuick
 
 // Once-per-shell coordination for one plugin.
