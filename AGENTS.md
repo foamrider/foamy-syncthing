@@ -130,9 +130,13 @@ The install script checks the user manager's whole `UnitPath` (from
 (`.wants/`, `.requires/`, `.upholds/`) before the package install. After
 `daemon-reload` it enables the unit only when `systemctl --user show`
 reports the package's own fragment, no drop-in, no source path and no other
-name, and the search path holds no drop-in or dependency entry; it runs the
-same check again after `enable --now` and then only reports. Keep these
-checks when you change it.
+name, with `NeedDaemonReload=no`, and the search path holds no drop-in or
+dependency entry. `enable` (never `--now`) reads the unit files again, so
+it first runs `enable --runtime` and, after a second `daemon-reload`, the
+same check, and also that `WantedBy` lists `default.target` (the reference
+keeps the checked unit loaded), before a separate `start`. Only when the
+check after the start passes does a persistent `enable` follow, checked
+once more; a failed check only reports. Keep these checks when you change it.
 
 <!-- foamy-kit review: begin; managed by foamy-kit sync.sh, edit outside this block -->
 ## Code review

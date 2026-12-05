@@ -1,5 +1,12 @@
 # Changelog
 
+## 1.5.1
+
+- The installer checks the service that systemd loaded before starting
+  Syncthing. It enables startup at future logins only after the running
+  service passes the same check. The setup terminal identifies any
+  customization that interrupted installation.
+
 ## 1.5.0
 
 - Before sending the GUI API key over plain HTTP, verify that the local

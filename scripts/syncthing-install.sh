@@ -144,7 +144,7 @@ ensure_initial_install() {
   state="$(jq -r '.state' <<<"$status")" || return
   blocking="$(jq -r '.blocking' <<<"$status")" || return
   if [[ -n $blocking ]]; then
-    fail "Syncthing must be absent before installing it (state: $state). Remove or move $blocking first."
+    fail "Syncthing must be absent before installing it (state: $state). Inspect $blocking. If this customization is intentional, set up Syncthing manually."
     return
   fi
   [[ $state == missing ]] || fail \
@@ -153,18 +153,23 @@ ensure_initial_install() {
 
 # What the user manager loaded for the unit: the package's own unit file
 # under its own name only (an alias brings its own drop-ins and dependency
-# directories), with no drop-in and not generated, and no drop-in or
-# dependency entry in its search path. Anything else is a customization the
-# install does not enable or start. (systemctl show merges dependencies
-# from the unit file, default dependencies and the dependency directories
-# without naming the source, so the directories themselves are checked.)
-# $1 starts each message.
+# directories), with no drop-in and not generated, unchanged on disk since
+# it was loaded, and no drop-in or dependency entry in its search path.
+# Anything else is a customization the install does not enable or start.
+# (systemctl show merges dependencies from the unit file, default
+# dependencies and the dependency directories without naming the source, so
+# the directories themselves are checked.) With "pinned", default.target
+# must also want the loaded unit: the manager keeps a unit that another
+# loaded unit references in memory (systemd.unit(5), CollectMode=), so
+# until the next daemon-reload a start runs this checked definition and
+# does not load the files again. $2 starts each message.
 verify_loaded_unit() {
-  local outcome=$1 show="" line="" load="" fragment="" dropins="" source="" names="" owner="" added=""
+  local phase=$1 outcome=$2 show="" line="" load="" fragment="" dropins="" source="" names=""
+  local stale="" wanted_by="" active="" sub="" owner="" added=""
   show="$(systemctl --user show "$service_name" --property=LoadState \
     --property=FragmentPath --property=DropInPaths --property=SourcePath \
-    --property=Names)" \
-    || fail "Could not inspect $service_name" || return
+    --property=Names --property=NeedDaemonReload --property=WantedBy --property=ActiveState --property=SubState)" \
+    || fail "$outcome: could not inspect $service_name" || return
   while IFS= read -r line; do
     case $line in
       LoadState=*) load="${line#*=}" ;;
@@ -172,6 +177,10 @@ verify_loaded_unit() {
       DropInPaths=*) dropins="${line#*=}" ;;
       SourcePath=*) source="${line#*=}" ;;
       Names=*) names="${line#*=}" ;;
+      NeedDaemonReload=*) stale="${line#*=}" ;;
+      WantedBy=*) wanted_by="${line#*=}" ;;
+      ActiveState=*) active="${line#*=}" ;;
+      SubState=*) sub="${line#*=}" ;;
     esac
   done <<<"$show"
   [[ -z $dropins ]] || fail "$outcome: these drop-ins change it: $dropins" || return
@@ -182,10 +191,20 @@ verify_loaded_unit() {
     "$outcome: it loads from ${fragment:-no file}, not from $package_unit" || return
   [[ $names == "$service_name" ]] || fail \
     "$outcome: other unit names lead to it: ${names:-none}" || return
+  [[ $stale == no ]] || fail \
+    "$outcome: its files changed on disk after systemd loaded it" || return
+  if [[ $phase != unpinned && " $wanted_by " != *" default.target "* ]]; then
+    fail "$outcome: default.target does not want it (wanted by: ${wanted_by:-nothing})"
+    return
+  fi
   owner="$(pacman -Qqo "$package_unit" 2>/dev/null)" || owner=""
   [[ $owner == syncthing ]] || fail \
     "$outcome: $package_unit does not belong to the syncthing package" || return
-  added="$(unit_file_in_search_path)" || return
+  if [[ $phase == running && "$active/$sub" != active/running ]]; then
+    fail "$outcome: service state is ${active:-unknown}/${sub:-unknown}"
+    return
+  fi
+  added="$(unit_file_in_search_path)" || fail "$outcome: could not verify the user unit search path" || return
   [[ -z $added ]] || fail "$outcome: $added changes it" || return
 }
 
@@ -198,16 +217,28 @@ install_package() {
   omarchy pkg add syncthing
   step "Checking the Syncthing user service"
   systemctl --user daemon-reload
-  verify_loaded_unit "$service_name was not enabled"
-  step "Enabling the Syncthing user service"
-  # No reload, so a unit file added after the check is not loaded by this
-  # call. That doesn't pin the checked unit: enable reads the unit files
-  # again, and systemd may unload an inactive unit and load it anew. Only
-  # this user's processes (or root) can change these directories, so check
-  # once more once it runs and leave stopping it to the user.
-  systemctl --user enable --now --no-reload "$service_name"
+  verify_loaded_unit unpinned "$service_name was not enabled"
+  step "Enabling the Syncthing user service for this session"
+  # Enable reads the unit files again, so it doesn't start anything (no
+  # --now): the start below runs only after the unit it will start is
+  # checked. The runtime entry ($XDG_RUNTIME_DIR, gone after logout or
+  # reboot) is loaded by the reload and keeps the unit loaded from here
+  # on; a failed check leaves nothing that starts at a later login.
+  systemctl --user enable --runtime --no-reload "$service_name"
+  systemctl --user daemon-reload
   step "Checking the Syncthing user service again"
-  verify_loaded_unit "$service_name was enabled and started, but it changed after the check"
+  verify_loaded_unit pinned "$service_name was not started. Its enable link is session-only; later logins are unchanged"
+  step "Starting the Syncthing user service"
+  systemctl --user start "$service_name"
+  # Only this user's processes (or root) can reload the manager in between;
+  # report such a change and leave the running service to the user.
+  verify_loaded_unit running \
+    "$service_name was started for this session, but not enabled for later logins: it changed after the check"
+  step "Enabling the Syncthing user service for later logins"
+  # Reads the unit files again and starts nothing; it adds the entry that
+  # starts Syncthing at the next login.
+  systemctl --user enable --no-reload "$service_name"
+  verify_loaded_unit running "$service_name was started and enabled, but it changed after the check"
 }
 
 run_and_prompt() {

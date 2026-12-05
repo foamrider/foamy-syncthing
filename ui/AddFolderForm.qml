@@ -210,7 +210,7 @@ Column {
         objectName: "pathField"
         Layout.fillWidth: true
         Layout.minimumWidth: 0
-        placeholderText: "~/Documents"
+        placeholderText: "/home/user/Documents"
         Accessible.name: FoamyI18n.t("Existing directory")
       }
       FoamyAction {
