@@ -37,10 +37,17 @@ lock_file() {
 
 operation_running() {
   local file="$1" code=0
-  [[ -e $file ]] || return 1
+  if [[ ! -e $file ]]; then
+    echo false
+    return
+  fi
   # A shared lock conflicts only with a run's exclusive one.
-  flock --nonblock --shared --conflict-exit-code 75 "$file" true || code=$?
-  ((code == 75))
+  flock --nonblock --shared --conflict-exit-code 75 "$file" /usr/bin/true || code=$?
+  case $code in
+    0) echo false ;;
+    75) echo true ;;
+    *) fail "Could not inspect the Syncthing installer lock (flock exited $code)" ;;
+  esac
 }
 
 # The user manager's unit search path, one directory per line. busctl's
@@ -97,7 +104,7 @@ blocking_file() {
 detect_status() {
   local executable="" executable_path="" blocking="" lock=""
   local flatpak_id="com.github.zocker_160.SyncThingy"
-  local label="Not installed" state="missing"
+  local label="Not installed" state="missing" running=""
 
   require_command flock
   lock="$(lock_file)"
@@ -122,13 +129,13 @@ detect_status() {
     fi
   fi
 
+  running="$(operation_running "$lock")" || return
   jq -n \
     --arg state "$state" \
     --arg label "$label" \
     --arg executable "$executable_path" \
     --arg blocking "$blocking" \
-    --argjson operationRunning \
-    "$(operation_running "$lock" && echo true || echo false)" \
+    --argjson operationRunning "$running" \
     '{
       state: $state,
       label: $label,
