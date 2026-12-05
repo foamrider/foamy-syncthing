@@ -1,8 +1,8 @@
 # foamy-kit.lock: written by foamy-kit sync.sh; do not edit.
 # Hashes are of each file's body (the file without its stamp line);
 # notices, REVIEW.md and kit/i18n-texts.json are hashed whole. tests/kit-check.sh verifies them.
-version 0.17.3
-source eeab50676c361b880b63e743c1f6793b1ac75257
+version 0.18.0
+source 365a075ca8a79719050f21b5b34627b5f42b257a
 components FoamyAction,FoamyButton,FoamyClickAway,FoamyClipboard,FoamyCursor,FoamyDropdown,FoamyHeader,FoamyHeroBand,FoamyI18n,FoamyIcon,FoamyInfoNote,FoamyIpc,FoamyMenu,FoamyMotion,FoamyNative,FoamyNumberField,FoamyPalette,FoamyPopup,FoamyPopupCard,FoamyPrefs,FoamySettings,FoamyShadow,FoamyShared,FoamyStyle,FoamyTabs,FoamyText,FoamyTitleAction,FoamyWheelScroll,SafeTextField
 5079c3e4ecd2ca5399dff48f64327729d8e84916a4c73fbcb9e0491b16014990  .github/workflows/checks.yml
 98bd9e4430551129a6f4c309ee8ba59b66514db5ca1d4c5b7151ec308f6d632b  .github/workflows/verify-native.yml
@@ -32,8 +32,8 @@ ac985fdddb1be105d4ca5590c31fb7972e55cf5b05a792ef618a80afda25980f  kit/FoamyMotio
 0e877660044748bd8926a24de47ee8f6f194e085fb20b794e0621b039eda1eb4  kit/FoamyNative.js
 cafaa5756e1f001328ddccb77202af8a4f308471dbb55532c44c23df6df67bf9  kit/FoamyNumberField.qml
 8fd27af6a5b949d666130774bebbde212929d7d1b8bce0f99dc4c9de5908700e  kit/FoamyPalette.qml
-fc80b2184a8c65ad07a3d9a1d88a6a29d825265aed14e2b0779f2335c310cb1c  kit/FoamyPopup.qml
-faaa5d90ab037506d776a0551201016f369cdf36feaa4f2c3590df157d71b465  kit/FoamyPopupCard.qml
+866891c6e36c9abdc83286f89a5e10f08630346a4403a6c197bd7b02954fb4dd  kit/FoamyPopup.qml
+04a78f5ab2e8450aa707bcb811de24010477397fc8e8b962f7d2498e9d9443b7  kit/FoamyPopupCard.qml
 6cc5852ff9a1eabd8b4868035a9e246f36382c48fc90bebeafb87859239d3432  kit/FoamyPrefs.js
 7a2d60361f0ea0176830ab8c3911a4ed157c0b9b6171b70bb1ae283611c0d7e9  kit/FoamyPrefsQueue.qml
 4b03f2d9e8fff85a29ab30909dc4bef9c3c0e84a138bd804f804fd7758daf8bc  kit/FoamySettingsError.qml
@@ -42,7 +42,7 @@ b600b580cc64df6aa412d88e6525e857c0eb17514619d13b2c58348e36288d63  kit/FoamySetti
 8cdbb9c29ea18347ca78e37895688ee44c32c521868aaecfbe99e11f8255b073  kit/FoamySettingsSection.qml
 dd3f3138f410fe1292c8a428aa594a618d41951892c811c2329791c45fcfb5f1  kit/FoamySettingsState.qml
 b09817c8b83b3e300ae23f9e7136c896c1363e0452b924cfc9f697cff4bbd17b  kit/FoamyShadow.qml
-f2a3e36a230b58de6bd344d731525919d1e0388e00ca26c3106be65fe4cf47eb  kit/FoamyShared.qml
+5c1689028465d05e3d0775ce50cf4352522be3fa5d796269977ae42bac4b64d2  kit/FoamyShared.qml
 71da996db11f8a629ace9ef2dd0788fc480dc2a5a121a550f42f658b9b5b38e2  kit/FoamyStyle.qml
 8e8987cb2ea61fb6718729a34b40239dbd5bab11ac32ae4d075c2befbb4b5cc4  kit/FoamyTabs.qml
 fd98aff70d15aba2958c2b382eae54f006a53d4c876e2de9389bd4e341c5265d  kit/FoamyText.js
