@@ -10,6 +10,7 @@ use std::fs;
 use std::io::Read;
 use std::os::unix::ffi::OsStringExt;
 use std::os::unix::fs::PermissionsExt;
+use std::path::{Path, PathBuf};
 use std::time::Duration;
 
 use foamy_helper::child::Bounded;
@@ -56,12 +57,12 @@ fn failure(code: Code, message: &str) -> Error {
 
 pub fn discover(options: &Options) -> Result<Target, Error> {
     if !options.config_path.is_empty() {
-        return target_from_config(&options.config_path, &options.expected_device_id);
+        return target_from_config(&options.config_path, &options.expected_device_id, true);
     }
     if !options.endpoint.is_empty() {
         return target_from_explicit(options);
     }
-    let mut paths = existing(&candidate_config_paths());
+    let mut paths = existing(&candidate_config_paths(env));
     let mut native = true;
     if paths.len() != 1
         && let Some(path) = syncthing_config_path()
@@ -79,7 +80,7 @@ pub fn discover(options: &Options) -> Result<Target, Error> {
             "Syncthing configuration was not found",
         )),
         1 => {
-            let mut target = target_from_config(&paths[0], &options.expected_device_id)?;
+            let mut target = target_from_config(&paths[0], &options.expected_device_id, !native)?;
             // Flatpak discovery must not authorize the default native user service.
             target.automatic = native;
             Ok(target)
@@ -99,8 +100,8 @@ fn env(name: &str) -> String {
     std::env::var(name).unwrap_or_default()
 }
 
-fn candidate_config_paths() -> Vec<String> {
-    let home = home();
+pub(super) fn candidate_config_paths(env: impl Fn(&str) -> String) -> Vec<String> {
+    let home = env("HOME");
     let mut config_home = env("XDG_CONFIG_HOME");
     if config_home.is_empty() && !home.is_empty() {
         config_home = join(&[&home, ".config"]);
@@ -145,7 +146,7 @@ fn existing(paths: &[String]) -> Vec<String> {
 }
 
 /// `syncthing paths` (3 s, 64 KiB): the line after "Configuration file:".
-fn syncthing_config_path() -> Option<String> {
+fn syncthing_paths() -> Option<Vec<u8>> {
     let binary = gocompat::look_path("syncthing")?;
     let output = Bounded::new(binary)
         .arg("paths")
@@ -153,9 +154,11 @@ fn syncthing_config_path() -> Option<String> {
         .max_output(MAX_PATHS_OUTPUT)
         .run()
         .ok()?;
-    output
-        .success()
-        .then(|| parse_config_path(&output.stdout))?
+    output.success().then_some(output.stdout)
+}
+
+fn syncthing_config_path() -> Option<String> {
+    parse_config_path(&syncthing_paths()?)
 }
 
 pub(super) fn parse_config_path(stdout: &[u8]) -> Option<String> {
@@ -174,6 +177,44 @@ pub(super) fn parse_config_path(stdout: &[u8]) -> Option<String> {
     None
 }
 
+/// Keep both paths from the same resolution. An explicit URL has no config
+/// argument, so only this exact default pair may identify its local daemon.
+pub(super) struct EndpointPaths {
+    pub config: String,
+    pub lock: Option<PathBuf>,
+    pub default_only: bool,
+}
+
+pub(super) fn parse_endpoint_paths(bytes: &[u8]) -> Option<(String, PathBuf)> {
+    let config = parse_config_path(bytes)?;
+    let mut lines = std::str::from_utf8(bytes).ok()?.lines().map(str::trim);
+    lines.find(|line| *line == "Database location:")?;
+    let db = Path::new(lines.next()?);
+    (Path::new(&config).is_absolute() && db.is_absolute())
+        .then_some((config, db.parent()?.join("syncthing.lock")))
+}
+
+pub(super) fn endpoint_paths(config: &str) -> EndpointPaths {
+    let default_only = config.is_empty();
+    if let Some((reported, lock)) = syncthing_paths().as_deref().and_then(parse_endpoint_paths)
+        && (default_only || reported == config)
+    {
+        return EndpointPaths {
+            config: reported,
+            lock: Some(lock),
+            default_only,
+        };
+    }
+    EndpointPaths {
+        config: config.to_owned(),
+        lock: Path::new(config)
+            .parent()
+            .filter(|p| p.is_absolute())
+            .map(|p| p.join("syncthing.lock")),
+        default_only,
+    }
+}
+
 /// `FindExecutable("")`: `syncthing` on `PATH`, absolute, or empty.
 pub fn find_executable() -> String {
     gocompat::look_path("syncthing")
@@ -181,7 +222,11 @@ pub fn find_executable() -> String {
         .unwrap_or_default()
 }
 
-fn target_from_config(path: &str, expected_device_id: &str) -> Result<Target, Error> {
+fn target_from_config(
+    path: &str,
+    expected_device_id: &str,
+    prefer_pin: bool,
+) -> Result<Target, Error> {
     let clean_path = abs(path).map_err(|_| failure(Code::Config, "invalid configuration path"))?;
     let file = fs::File::open(&clean_path)
         .map_err(|_| failure(Code::Config, "could not read Syncthing configuration"))?;
@@ -202,10 +247,19 @@ fn target_from_config(path: &str, expected_device_id: &str) -> Result<Target, Er
             "Syncthing API credential is missing",
         ));
     }
-    let (endpoint, unix_socket, local) = normalize_endpoint(&gui.address, gui.tls)?;
+    let (mut endpoint, unix_socket, local) = normalize_endpoint(&gui.address, gui.tls)?;
+    let certificate = join(&[&dir(&clean_path), "https-cert.pem"]);
+    // A packaged or explicitly selected daemon may use a different executable.
+    // Syncthing accepts TLS on the GUI port even with HTTPS enforcement off.
+    if prefer_pin
+        && regular_file(&certificate)
+        && foamy_helper::tls::cpu_supported()
+        && (endpoint.starts_with("http://") || endpoint.starts_with("unix://"))
+    {
+        endpoint.insert(4, 's');
+    }
     let mut tls_certificate = String::new();
     if endpoint.starts_with("https://") || endpoint.starts_with("unixs://") {
-        let certificate = join(&[&dir(&clean_path), "https-cert.pem"]);
         if !regular_file(&certificate) {
             return Err(failure(Code::Tls, "local HTTPS certificate was not found"));
         }
@@ -258,6 +312,18 @@ fn target_from_explicit(options: &Options) -> Result<Target, Error> {
         tls_certificate,
         insecure_tls: options.insecure_tls,
     })
+}
+
+/// Read the selected pin through a single regular file descriptor, including
+/// when a packaged GUI uses TLS without enforcing it in its configuration.
+pub(super) fn read_certificate(path: &str) -> Result<Vec<u8>, Error> {
+    let error = || failure(Code::Tls, "could not read TLS certificate");
+    let flags = OFlags::RDONLY | OFlags::NONBLOCK | OFlags::NOCTTY | OFlags::CLOEXEC;
+    let file = fs::File::from(rustix::fs::open(path, flags, Mode::empty()).map_err(|_| error())?);
+    if !file.metadata().map_err(|_| error())?.is_file() {
+        return Err(error());
+    }
+    foamy_helper::io::read_limited(file, 64 << 10).map_err(|_| error())
 }
 
 /// A regular file (not a link) readable by its owner only, at most 4 KiB.
@@ -641,6 +707,47 @@ mod tests {
             Ok(text) => format!("ok {text}"),
             Err(error) => error.message,
         }
+    }
+
+    #[test]
+    fn packaged_gui_can_use_its_pin_without_https_enforcement() {
+        let dir = credential_dir("packaged-gui-pin");
+        let config = dir.join("config.xml");
+        let pin = dir.join("https-cert.pem");
+        for (address, plain, secure) in [
+            ("127.0.0.1:8384", "http", "https"),
+            ("192.0.2.10:8384", "http", "https"),
+            ("/gui.sock", "unix", "unixs"),
+        ] {
+            fs::write(
+                &config,
+                format!("<c><gui><address>{address}</address><apikey>fixture</apikey></gui></c>"),
+            )
+            .unwrap();
+            let selected = || target_from_config(config.to_str().unwrap(), "", true).unwrap();
+            assert_eq!(selected().endpoint.split_once("://").unwrap().0, plain);
+            fs::write(&pin, b"fixture pin").unwrap();
+            let target = selected();
+            assert_eq!(target.local, address != "192.0.2.10:8384");
+            if foamy_helper::tls::cpu_supported() {
+                assert_eq!(target.endpoint.split_once("://").unwrap().0, secure);
+                assert_eq!(
+                    fs::canonicalize(&target.tls_certificate).unwrap(),
+                    fs::canonicalize(&pin).unwrap()
+                );
+                assert!(matches!(
+                    super::super::new_client(target),
+                    Err(Error {
+                        code: Code::Tls,
+                        ..
+                    })
+                ));
+            } else {
+                assert_eq!(target.endpoint.split_once("://").unwrap().0, plain);
+            }
+            fs::remove_file(&pin).unwrap();
+        }
+        fs::remove_dir_all(dir).unwrap();
     }
 
     #[test]

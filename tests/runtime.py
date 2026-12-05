@@ -1954,7 +1954,7 @@ def run_live(host):
         )
         systemctl = work / "systemctl.json"
         binary = runner.base / "bin" / "syncthing"
-        binary.symlink_to("/usr/bin/python3")
+        core_harness.install_fixture_executable(binary)
         unit = {
             "LoadState": "loaded",
             "ActiveState": "active",
@@ -1963,7 +1963,7 @@ def run_live(host):
             "ExecStart": ["/usr/bin/syncthing", "serve", "--no-browser"],
         }
         defaults = {key: runner.env[key] for key in ("HOME", "XDG_STATE_HOME", "XDG_CONFIG_HOME")}
-        unit_process = core_harness.fake_unit_process(work, binary, unit, defaults, syncthing.listener())
+        unit_process = core_harness.fake_unit_process(work, binary, unit, defaults, syncthing)
         (work / "paths").write_text(core_harness.PATHS)
         systemctl.write_text(json.dumps(unit))
         for name in ("STCONFDIR", "STHOMEDIR"):

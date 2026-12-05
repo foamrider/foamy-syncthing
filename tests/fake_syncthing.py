@@ -9,6 +9,7 @@ body). With `tls=True` it serves HTTPS with a throwaway certificate made by
 socket at that path instead of a loopback port."""
 
 import copy
+import errno
 import json
 import os
 import shutil
@@ -116,6 +117,33 @@ def make_certificate(directory, name="https"):
 
 
 class QuietServer(ThreadingHTTPServer):
+    owner = None
+
+    def set_owner(self, channel):
+        if self.owner is not None:
+            self.owner.close()
+        self.owner = channel
+
+    def server_close(self):
+        self.set_owner(None)
+        super().server_close()
+
+    def finish_request(self, request, client_address):
+        # The HTTP handler runs here so the test can change its replies. Give
+        # its fixture daemon the same accepted socket until this handler ends.
+        owner = self.owner
+        if owner is None:
+            return super().finish_request(request, client_address)
+        lifetime, worker_end = socket.socketpair()
+        with lifetime, worker_end:
+            try:
+                socket.send_fds(owner, [b"+"], [request.fileno(), worker_end.fileno()], socket.MSG_DONTWAIT)
+            except OSError as error:
+                # The fake manager can stop or replace its worker during accept.
+                if error.errno not in (errno.EBADF, errno.EPIPE, errno.ECONNRESET):
+                    raise
+            return super().finish_request(request, client_address)
+
     def handle_error(self, request, client_address):
         # Clients that hang up mid-reply (the core's deadlines, TLS refusals).
         pass

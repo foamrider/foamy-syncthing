@@ -212,8 +212,16 @@ impl Session {
         // itself is shown).
         if superseded.load(Ordering::Acquire)
             || since.is_some_and(|since| since != self.action_results.load(Ordering::Acquire))
-            || (snapshot.connection.online && failures != self.failures.load(Ordering::Acquire))
         {
+            return (published.clone(), error);
+        }
+        if snapshot.connection.online && failures != self.failures.load(Ordering::Acquire) {
+            // Keep the newer connection failure. This refresh still owns the
+            // unit inspection and can withdraw controls after the worker exits.
+            if published.state.lifecycle.can_control && !snapshot.lifecycle.can_control {
+                published.state.lifecycle = snapshot.lifecycle;
+                published.revision += 1;
+            }
             return (published.clone(), error);
         }
         cache.observation.definition = None;
@@ -342,7 +350,10 @@ impl Session {
             // Once health answered, control through an outage (or past an unverified
             // listener) requires the previously authenticated owner. A stopped or
             // explicitly configured replacement cannot qualify.
-            snapshot.lifecycle = if !error.code.distrusts()
+            // A connected but unidentified GUI is not evidence of an offline
+            // service. A later refused connection can still qualify for Start.
+            snapshot.lifecycle = if !(local.can_start && error.code == Code::Unverified)
+                && !error.code.distrusts()
                 && (!snapshot.connection.healthy || observation.has_verified_daemon())
             {
                 local
@@ -374,6 +385,7 @@ impl Session {
                 ),
             );
         }
+        observation.discard_departed(revoke);
         if observation.conflicts_with_device(&status.my_id) {
             distrust(observation);
         }
@@ -541,9 +553,10 @@ impl Session {
             &|why| self.revoke_current(&superseded, why),
         );
         // A local-only poll cannot resolve the partial API response.
-        if current.state.connection.healthy
-            && !current.state.connection.online
-            && !cache.observation.has_verified_daemon()
+        if (state.can_start && current.shows_unverified())
+            || (current.state.connection.healthy
+                && !current.state.connection.online
+                && !cache.observation.has_verified_daemon())
         {
             state = external(state);
         }

@@ -38,7 +38,7 @@ use std::time::{Duration, Instant};
 
 use foamy_helper::net::{DeadlineStream, TimeoutStream, is_deadline};
 
-use super::listener;
+use super::{discovery::EndpointPaths, listener, systemd::EndpointDaemon};
 use rustls::pki_types::ServerName;
 use rustls::{ClientConfig, ClientConnection, StreamOwned};
 
@@ -104,6 +104,30 @@ pub struct Response {
     pub body: Option<Vec<u8>>,
 }
 
+struct LocalEndpoint {
+    paths: EndpointPaths,
+    last_default: Mutex<Option<Arc<EndpointDaemon>>>,
+}
+
+impl LocalEndpoint {
+    fn daemon(&self, deadline: Instant) -> Option<Arc<EndpointDaemon>> {
+        let previous = self
+            .last_default
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone();
+        let daemon = Arc::new(EndpointDaemon::find(
+            &self.paths,
+            previous.as_deref(),
+            deadline,
+        )?);
+        if daemon.resolved_default() {
+            *self.last_default.lock().unwrap_or_else(|e| e.into_inner()) = Some(daemon.clone());
+        }
+        Some(daemon)
+    }
+}
+
 pub struct Transport {
     address: Address,
     host_header: String,
@@ -112,6 +136,7 @@ pub struct Transport {
     tls_usable: bool,
     /// Plain HTTP only: who may listen on the endpoint.
     listeners: Option<Arc<listener::Check>>,
+    local_endpoint: Option<LocalEndpoint>,
     /// The listener check's generation: a connection of an earlier one is
     /// not written to again (`verified_owner`, `retire`). Lock order:
     /// `generation`, then `idle`.
@@ -247,6 +272,8 @@ struct Connection {
     reader: BufReader<Stream>,
     /// `Transport::generation` when the connection was dialed.
     generation: u64,
+    daemon: Option<Arc<EndpointDaemon>>,
+    socket_fds: Vec<(u32, u64)>,
 }
 
 impl Drop for Connection {
@@ -444,7 +471,29 @@ fn connect_tcp(addresses: &[SocketAddr], dial_deadline: Instant) -> Result<TcpSt
 }
 
 impl Transport {
-    pub fn new(address: Address, tls: Option<Arc<ClientConfig>>) -> Transport {
+    pub(super) fn endpoint(
+        address: Address,
+        tls: Option<Arc<ClientConfig>>,
+        paths: Option<EndpointPaths>,
+    ) -> Transport {
+        let plain = tls.is_none();
+        let mut transport = Self::build(address, tls);
+        if plain {
+            transport.listeners = Some(Arc::new(listener::Check::system()));
+            transport.local_endpoint = paths.map(|paths| LocalEndpoint {
+                paths,
+                last_default: Mutex::new(None),
+            });
+        }
+        transport
+    }
+
+    #[cfg(test)]
+    pub(super) fn new(address: Address, tls: Option<Arc<ClientConfig>>) -> Transport {
+        Self::build(address, tls)
+    }
+
+    fn build(address: Address, tls: Option<Arc<ClientConfig>>) -> Transport {
         let (host_header, name_host) = match &address {
             Address::Tcp { host, port } if host.contains(':') => {
                 (format!("[{host}]:{port}"), host.clone())
@@ -459,6 +508,7 @@ impl Transport {
             tls_usable: tls.is_none() || foamy_helper::tls::cpu_supported(),
             tls,
             listeners: None,
+            local_endpoint: None,
             generation: RwLock::new(0),
             idle: Mutex::new(Vec::new()),
             #[cfg(test)]
@@ -468,6 +518,7 @@ impl Transport {
 
     /// Proves each listener before a connection is used (plain HTTP; with
     /// TLS the pinned certificate is the proof).
+    #[cfg(test)]
     pub fn with_listener_check(mut self, check: Arc<listener::Check>) -> Transport {
         self.listeners = Some(check);
         self
@@ -494,14 +545,38 @@ impl Transport {
         check: &listener::Check,
         stream: &TcpStream,
         before: &listener::Before,
-        late: listener::Late,
-    ) -> Result<(), Failure> {
+        daemon: Option<&EndpointDaemon>,
+        deadline: Instant,
+    ) -> Result<Vec<(u32, u64)>, Failure> {
         let (Ok(local), Ok(peer)) = (stream.local_addr(), stream.peer_addr()) else {
             return Err(Failure::Connection);
         };
-        check
-            .proven(local, peer, before, late)
-            .map_err(|refusal| self.refused(refusal))
+        let late = || Instant::now() >= deadline;
+        // The GUI can queue connections before accept() installs their descriptors.
+        // Back off between scans, using only the time left in this dial.
+        let mut delay = Duration::from_millis(2);
+        loop {
+            match check.proven_inodes(local, peer, before, &late) {
+                Ok(inodes) => {
+                    let Some(daemon) = daemon else {
+                        return Ok(Vec::new());
+                    };
+                    match listener::descriptors(&daemon.process, &inodes, &late) {
+                        _ if late() => return Err(self.refused(listener::Refusal::RefusedLate)),
+                        Ok(Some(slots)) => return Ok(slots),
+                        Ok(None) => {}
+                        Err(_) => return Err(Failure::Unverified),
+                    }
+                }
+                Err(listener::Refusal::AcceptPending) => {}
+                Err(reason) => return Err(self.refused(reason)),
+            }
+            std::thread::sleep(delay.min(deadline.saturating_duration_since(Instant::now())));
+            if late() {
+                return Err(Failure::Unverified);
+            }
+            delay = (delay * 2).min(Duration::from_millis(250));
+        }
     }
 
     /// A listener check that passed its deadline is a timeout (one that had
@@ -539,7 +614,7 @@ impl Transport {
         &self.host_header
     }
 
-    fn dial(&self, deadline: Instant) -> Result<Connection, Failure> {
+    fn dial(&self, deadline: Instant, require_daemon: bool) -> Result<Connection, Failure> {
         let remaining = |limit: Duration| -> Result<Duration, Failure> {
             let left = deadline
                 .saturating_duration_since(Instant::now())
@@ -552,7 +627,28 @@ impl Transport {
         };
         let dial_deadline = Instant::now() + remaining(DIAL_TIMEOUT)?;
         let generation = self.generation();
-        let check = self.listeners.as_deref().filter(|_| self.tls.is_none());
+        let daemon = if require_daemon {
+            let owner = self
+                .local_endpoint
+                .as_ref()
+                .and_then(|endpoint| endpoint.daemon(dial_deadline));
+            if Instant::now() >= dial_deadline {
+                self.retire();
+                return Err(Failure::Timeout);
+            }
+            owner
+        } else {
+            None
+        };
+        let strict = daemon
+            .as_ref()
+            .map(|daemon| listener::Check::for_daemon(daemon.owner));
+        let check = if require_daemon {
+            strict.as_ref()
+        } else {
+            self.listeners.as_deref()
+        };
+        let mut socket_fds = Vec::new();
         // The listener check's reads stop once the dial's deadline passed.
         let late = || Instant::now() >= dial_deadline;
         let socket = match &self.address {
@@ -565,7 +661,8 @@ impl Transport {
                 let before = check.map(|check| check.before(&addresses, &late));
                 let stream = connect_tcp(&addresses, dial_deadline)?;
                 if let (Some(check), Some(before)) = (check, &before) {
-                    self.prove(check, &stream, before, &late)?;
+                    socket_fds =
+                        self.prove(check, &stream, before, daemon.as_deref(), dial_deadline)?;
                 }
                 let _ = stream.set_nodelay(true);
                 Socket::Tcp(stream)
@@ -580,6 +677,11 @@ impl Transport {
                 Socket::Unix(stream)
             }
         };
+        // A refused connect identifies an offline endpoint. A reachable listener
+        // without a verified daemon must receive no request bytes.
+        if require_daemon && daemon.is_none() {
+            return Err(Failure::Unverified);
+        }
         let stream = match &self.tls {
             None => Stream::Plain(DeadlineStream::new(socket, deadline)),
             Some((config, name)) => {
@@ -615,18 +717,25 @@ impl Transport {
         Ok(Connection {
             reader: BufReader::with_capacity(16 * 1024, stream),
             generation,
+            daemon,
+            socket_fds,
         })
     }
 
     /// The pool holds only connections of the current generation: `put_idle`
     /// checks it, and each new generation clears the pool, both under the
     /// generation's lock.
-    fn take_idle(&self, method: &str) -> Option<Connection> {
+    fn take_idle(&self, method: &str, require_daemon: bool) -> Option<Connection> {
         let mut idle = self.idle.lock().unwrap_or_else(|e| e.into_inner());
         let now = Instant::now();
-        while let Some((since, connection)) = idle.pop() {
+        idle.retain(|(since, _)| now.saturating_duration_since(*since) < IDLE_TIMEOUT);
+        while let Some(index) = idle
+            .iter()
+            .rposition(|(_, c)| c.daemon.is_some() == require_daemon)
+        {
+            let (since, connection) = idle.swap_remove(index);
             let age = now.saturating_duration_since(since);
-            if age >= IDLE_TIMEOUT || connection.reader.get_ref().socket().stale() {
+            if connection.reader.get_ref().socket().stale() {
                 continue;
             }
             if method != "GET" && age >= FRESH_FOR_MUTATIONS {
@@ -679,8 +788,12 @@ impl Transport {
         }
         // A reused connection the server already closed fails before any
         // response byte: a GET then retries once on a new connection.
-        if let Some(connection) = self.take_idle(method) {
-            match self.exchange(connection, &message, deadline, max_body) {
+        let require_daemon = self.local_endpoint.is_some()
+            && headers
+                .iter()
+                .any(|(name, _)| name.eq_ignore_ascii_case("X-API-Key"));
+        if let Some(connection) = self.take_idle(method, require_daemon) {
+            match self.exchange(connection, &message, require_daemon, deadline, max_body) {
                 Ok(response) => return Ok(response),
                 // Retired before the write: nothing was sent, so any method
                 // dials again.
@@ -697,8 +810,8 @@ impl Transport {
         // it is dialed once more.
         let mut redials = 1;
         loop {
-            let attempt = self.dial(deadline).and_then(|connection| {
-                self.exchange(connection, &message, deadline, max_body)
+            let attempt = self.dial(deadline, require_daemon).and_then(|connection| {
+                self.exchange(connection, &message, require_daemon, deadline, max_body)
                     .map_err(|(failure, _)| failure)
             });
             match attempt {
@@ -726,6 +839,7 @@ impl Transport {
         &self,
         mut connection: Connection,
         message: &[u8],
+        require_daemon: bool,
         deadline: Instant,
         max_body: usize,
     ) -> Result<Response, (Failure, bool)> {
@@ -744,6 +858,24 @@ impl Transport {
             let generation = self.generation.read().unwrap_or_else(|e| e.into_inner());
             if connection.generation != *generation {
                 return Err((Failure::Stale, false));
+            }
+            if require_daemon && connection.daemon.is_none() {
+                return Err((Failure::Unverified, false));
+            }
+            if let Some(daemon) = &connection.daemon {
+                let end = deadline.min(Instant::now() + DIAL_TIMEOUT);
+                if !daemon.current(end)
+                    || !listener::still_holds(&daemon.process, &connection.socket_fds, &|| {
+                        Instant::now() >= end
+                    })
+                {
+                    if Instant::now() >= end {
+                        drop(generation);
+                        self.retire();
+                        return Err((Failure::Timeout, false));
+                    }
+                    return Err((Failure::Stale, false));
+                }
             }
             let stream = connection.reader.get_mut();
             stream
@@ -975,6 +1107,188 @@ fn read_chunked<R: BufRead>(reader: &mut R, body: &mut Vec<u8>, max: usize) -> i
 mod tests {
     use super::*;
     use std::io::Cursor;
+
+    // All identity evidence is synthetic. A socket pair carries a neutral
+    // marker through the ordinary write path without starting any service.
+    #[test]
+    fn credential_writes_require_current_proof_and_recover_after_restart() {
+        use rustix::fs::{AtFlags, CWD, StatxFlags, statx};
+        use std::fs;
+        use std::os::unix::fs::{MetadataExt, symlink};
+
+        let root = std::env::temp_dir().join(format!("foamy-write-proof-{}", std::process::id()));
+        fs::create_dir(&root).unwrap();
+        let root = fs::canonicalize(root).unwrap();
+        let proc = root.join("proc");
+        let task = proc.join("71");
+        fs::create_dir_all(task.join("fd")).unwrap();
+        fs::create_dir(task.join("fdinfo")).unwrap();
+        let installed = root.join("syncthing");
+        fs::write(&installed, b"fixture executable").unwrap();
+        symlink(&installed, task.join("exe")).unwrap();
+        let lock = root.join("syncthing.lock");
+        fs::write(&lock, b"").unwrap();
+        symlink(&lock, task.join("fd/4")).unwrap();
+        let ino = fs::metadata(&lock).unwrap().ino();
+        let mnt = statx(CWD, &lock, AtFlags::empty(), StatxFlags::MNT_ID)
+            .unwrap()
+            .stx_mnt_id;
+        let record = format!("1: FLOCK ADVISORY WRITE 71 00:00:{ino} 0 EOF");
+        let info = format!("mnt_id: {mnt}\nino: {ino}\nlock: {record}\n");
+        let slot = task.join("fdinfo/4");
+        let start = |tick| {
+            fs::write(
+                task.join("stat"),
+                format!("71 (fixture) S 1 {}{tick}", "0 ".repeat(17)),
+            )
+            .unwrap()
+        };
+        start(7);
+        fs::write(proc.join("locks"), &record).unwrap();
+        fs::write(&slot, "").unwrap();
+        let deadline = || Instant::now() + Duration::from_secs(3);
+        let selection = || EndpointPaths {
+            config: root.join("config.xml").to_str().unwrap().to_owned(),
+            lock: Some(lock.clone()),
+            default_only: true,
+        };
+        let launch = format!("syncthing\0serve\0--home\0{}\0", root.display());
+        fs::write(task.join("cmdline"), &launch).unwrap();
+        let proof = || {
+            EndpointDaemon::find_in(&proc, &installed, &selection(), None, deadline()).map(Arc::new)
+        };
+        let transport = Transport::endpoint(
+            Address::Unix(root.join("unused").into()),
+            None,
+            Some(selection()),
+        );
+        let send = |daemon, required, expected: bool| {
+            let (client, mut witness) = UnixStream::pair().unwrap();
+            witness
+                .write_all(b"HTTP/1.1 204 No Content\r\nConnection: close\r\n\r\n")
+                .unwrap();
+            let stream = Stream::Plain(DeadlineStream::new(Socket::Unix(client), deadline()));
+            let connection = Connection {
+                reader: BufReader::new(stream),
+                generation: 0,
+                daemon,
+                socket_fds: Vec::new(),
+            };
+            let result = transport.exchange(connection, b"marker", required, deadline(), 16);
+            let mut bytes = [0; 6];
+            match witness.read(&mut bytes) {
+                Ok(6) => {
+                    assert!(expected, "a refused write reached the socket");
+                    assert_eq!(&bytes, b"marker");
+                }
+                Ok(0) => assert!(!expected, "the verified write was missing"),
+                Err(error) if error.kind() == io::ErrorKind::ConnectionReset => assert!(!expected),
+                other => panic!("unexpected write result {other:?}"),
+            }
+            result.map(|r| r.status).map_err(|(why, _)| why)
+        };
+        assert!(proof().is_none());
+        assert!(matches!(send(None, true, false), Err(Failure::Unverified)));
+        assert!(matches!(send(None, false, true), Ok(204)));
+
+        fs::write(&slot, &info).unwrap();
+        assert!(matches!(send(proof(), true, true), Ok(204)));
+
+        // Queue the health connection last. Ordinary HTTP dispatch must still
+        // select the authenticated pool for an API request and preserve health.
+        let queue = |daemon| {
+            let (client, peer) = UnixStream::pair().unwrap();
+            let stream = Stream::Plain(DeadlineStream::new(Socket::Unix(client), deadline()));
+            transport.put_idle(Connection {
+                reader: BufReader::new(stream),
+                generation: 0,
+                daemon,
+                socket_fds: Vec::new(),
+            });
+            peer
+        };
+        let api = queue(Some(proof().unwrap()));
+        let health = queue(None);
+        for (mut peer, path, headers) in [
+            (
+                api,
+                "/rest/system/status",
+                vec![("X-API-Key", "fixture-only")],
+            ),
+            (health, "/rest/noauth/health", Vec::new()),
+        ] {
+            let mut reply = peer.try_clone().unwrap();
+            transport.before_next_write(move || {
+                reply
+                    .write_all(b"HTTP/1.1 204 No Content\r\nConnection: close\r\n\r\n")
+                    .unwrap()
+            });
+            let response = transport
+                .request("GET", path, &headers, None, Duration::from_secs(2), 128)
+                .unwrap();
+            assert_eq!(response.status, 204);
+            let mut bytes = String::new();
+            peer.read_to_string(&mut bytes).unwrap();
+            assert!(bytes.starts_with(&format!("GET {path} HTTP/1.1\r\n")));
+            assert_eq!(bytes.contains("\r\nX-API-Key: "), !headers.is_empty());
+        }
+
+        // A separate config/data launch also identifies its lock without any
+        // manager or endpoint reply, including when the launcher set the paths.
+        let config = root.join("settings/config.xml");
+        let custom = |hint| {
+            EndpointDaemon::find_in(
+                &proc,
+                &installed,
+                &EndpointPaths {
+                    config: config.to_str().unwrap().to_owned(),
+                    lock: hint,
+                    default_only: false,
+                },
+                None,
+                deadline(),
+            )
+            .map(Arc::new)
+        };
+        fs::write(task.join("cmdline"), b"syncthing\0serve\0").unwrap();
+        fs::write(
+            task.join("environ"),
+            format!(
+                "STCONFDIR={}\0STDATADIR={}\0",
+                root.join("settings").display(),
+                root.display()
+            ),
+        )
+        .unwrap();
+        let unrelated = (100..124)
+            .map(|pid| format!("1: FLOCK ADVISORY WRITE {pid} 00:00:{pid} 0 EOF\n"))
+            .collect::<String>();
+        fs::write(proc.join("locks"), format!("{unrelated}{record}")).unwrap();
+        let external = custom(None)
+            .expect("the external daemon holds the lock for its split config and data paths");
+        assert!(matches!(send(Some(external), true, true), Ok(204)));
+        fs::write(
+            task.join("environ"),
+            b"STCONFDIR=/other\0STDATADIR=/elsewhere\0",
+        )
+        .unwrap();
+        assert!(custom(None).is_none());
+        assert!(
+            custom(Some(lock.clone())).is_none(),
+            "a matching lock cannot override a different configured daemon"
+        );
+
+        fs::write(task.join("cmdline"), &launch).unwrap();
+        let kept = proof().unwrap();
+        start(8);
+        assert!(matches!(send(Some(kept), true, false), Err(Failure::Stale)));
+        assert!(matches!(send(proof(), true, true), Ok(204)));
+        let kept = proof().unwrap();
+        fs::write(&slot, "").unwrap();
+        assert!(matches!(send(Some(kept), true, false), Err(Failure::Stale)));
+        assert!(proof().is_none());
+        fs::remove_dir_all(root).unwrap();
+    }
 
     fn chunked(input: &[u8], max: usize) -> (io::Result<bool>, Vec<u8>) {
         let mut body = Vec::new();

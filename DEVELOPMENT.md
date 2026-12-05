@@ -1,6 +1,6 @@
 # Development
 
-Targets Omarchy 4.5, with runtime feature detection only.
+Targets Omarchy 4.5 and 4.6, with runtime feature detection.
 
 ## Layout
 
@@ -35,6 +35,28 @@ Targets Omarchy 4.5, with runtime feature detection only.
 - Nothing polls for the UI while the popup is closed; the install probe runs
   only while Syncthing is offline; the conflict scan runs on folder-set
   changes and the 5-minute timer.
+- Credential delivery is independent of lifecycle authorization. For plain
+  HTTP, `syncthing paths` supplies the selected default config and database
+  directory. An explicit config may use its adjacent lock. For split
+  directories, the daemon's launch arguments or Syncthing directory variables
+  must associate the selected config with the data directory. A conflicting
+  launch path prevents credential delivery even when the lock hint matches.
+  An explicit URL without a config requires the discovered default config and
+  lock together. For a default launch, run the installed `syncthing paths`
+  with the lock owner's allowlisted directory environment within the dial
+  deadline. Resolve at most once per dial. Reuse the result for a verified
+  live owner with the same launch environment and lock. A cold lookup with
+  competing config files cannot establish which one the daemon opened.
+- The transport reads at most 512 KiB of `/proc/locks` and tries the expected
+  inode first. It checks up to 256 process entries and inspects descriptors of
+  up to 16 same-user processes running the installed executable. The matching
+  descriptor's fdinfo must report the exclusive whole-file flock. TCP also
+  requires the listeners across the dial and the accepted socket for the exact
+  connection. The helper waits up to the dial deadline for accept to publish the
+  socket inode and descriptor, with up to 250 ms between checks. Unix peer credentials must name
+  the same PID. Each write rechecks the executable, process, lock and
+  recorded socket descriptors. Key-free health uses a separate pool.
+  A departed lifecycle owner is discarded before comparing device IDs.
 - Plain HTTP: the transport (`native/src/core/http.rs`) asks the listener
   check (`listener.rs`) before and after each TCP connect and writes nothing
   unless the connection stays on this host and the table whose listener
@@ -42,7 +64,8 @@ Targets Omarchy 4.5, with runtime feature detection only.
   same proven sockets both times, in the same form (base or strong); a
   change of form is no proof and dials once more. The kernel can repeat
   a row while the table grows: rows of one table with the same address
-  pair are one socket, each row's user checked; rows in both tables are
+  pair must agree on the accepted inode for credential delivery. Each row's
+  user is checked. Rows in both tables are
   ambiguous. On a Unix socket it checks the peer credentials once
   connected. A check that ends after the dial deadline is a timeout,
   whatever it found; one that found a refusal first (`RefusedLate`) also
@@ -67,8 +90,8 @@ Targets Omarchy 4.5, with runtime feature detection only.
   the moment of an owner change through the check's `Source` (and
   `Transport::before_next_write`); test folders come from `scratch()`,
   never a removed and recreated name; the
-  black-box tests give the fixture daemon the fake Syncthing's listener,
-  which it holds and listens on (`core_harness.fake_unit_process(listener=…)`).
+  black-box tests give the fixture worker its listener and the accepted TCP
+  descriptors for the lifetime of the HTTP fixture's handlers.
 - Keep a test's descriptors few and close-on-exec: other tests count the
   descriptors of this process and of the children they spawn.
 - To confirm an external daemon after a verified worker exits, also check

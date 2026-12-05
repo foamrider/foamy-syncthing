@@ -1,25 +1,15 @@
 # Changelog
 
-## Unreleased
+## 1.5.0
 
-- Send the API key over plain HTTP only to a listener the kernel proves.
-  TCP: the connection must stay on this host, and the listening sockets in
-  the table (`/proc/net/tcp` or `tcp6`) whose listener took it must belong
-  to you or root, before the connect and after it; once the core verified
-  Syncthing's process, that process must hold them open. A `unix://` GUI
-  socket: the process listening on it must run as you or root, and be the
-  verified Syncthing process. Until that verification, any of your own
-  processes listening there passes. This holds on every new connection
-  (the event stream's reconnects too; kept connections end when the
-  verified process changes), and the core writes nothing on a connection
-  that fails and stops using the connections it kept; the popup says
-  "Syncthing not verified" as soon as the event stream or an action meets
-  such a connection, also while a Start or Stop runs, and again shows the
-  newest state once Syncthing answers or fails in another way; Start and
-  Stop stay as in an outage. A Syncthing on another host now needs HTTPS. Many short
-  connections of another local user can fill the socket table past the
-  check's bound; the core then sends nothing. Before, the key went out on
-  the first connection to the address, to whatever listened there.
+- Before sending the GUI API key over plain HTTP, verify that the local
+  Syncthing daemon holds the selected data lock and owns the connection.
+  The check also runs on requests that reuse a connection. Health probes
+  carry no key. If the helper cannot verify the daemon, the popup shows
+  "Syncthing not verified". For a nondefault instance, select its config
+  or use HTTPS with its pinned GUI certificate. Remote instances need HTTPS.
+  After a package upgrade, restart the daemon if the popup still shows
+  "Syncthing not verified".
 - Install Syncthing only when nothing customizes its user service: the
   install button's check now looks for a `syncthing.service` unit file,
   drop-in or `.wants/`, `.requires/` or `.upholds/` entry in every directory

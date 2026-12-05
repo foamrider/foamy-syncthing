@@ -95,8 +95,7 @@ fn new_client(target: Target) -> Result<Client, Error> {
         } else if target.tls_certificate.is_empty() {
             tls::Mode::SystemRoots
         } else {
-            let contents = std::fs::read(&target.tls_certificate)
-                .map_err(|_| Error::new(Code::Tls, "could not read TLS certificate"))?;
+            let contents = discovery::read_certificate(&target.tls_certificate)?;
             tls::pin_from_pem(&contents)
                 .ok_or_else(|| Error::new(Code::Tls, "TLS certificate is invalid"))?
         };
@@ -107,12 +106,10 @@ fn new_client(target: Target) -> Result<Client, Error> {
     } else {
         None
     };
-    let mut transport = http::Transport::new(address, tls);
-    // Plain HTTP has no proof of its own: the kernel gives it (socket
-    // tables for TCP, peer credentials for a Unix socket).
-    if scheme == "http" {
-        transport = transport.with_listener_check(Arc::new(listener::Check::system()));
-    }
+    let paths = tls
+        .is_none()
+        .then(|| discovery::endpoint_paths(&target.config_path));
+    let transport = http::Transport::endpoint(address, tls, paths);
     Ok(Client::new(
         transport,
         target.api_key,

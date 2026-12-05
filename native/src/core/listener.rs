@@ -2,7 +2,8 @@
 //! listener could not repeat (device ID, version, headers), so what the
 //! core knows about the listener comes from the kernel. The base form shows
 //! only that this user or root owns it, not that it is Syncthing; only the
-//! strong form ties it to the Syncthing process the lifecycle code verified.
+//! strong form ties it to a verified Syncthing process. Only keyless health
+//! can use the base form. Credentialed writes require the selected lock.
 //!
 //! TCP, any address: `/proc/net/tcp` and `tcp6` list every socket with its
 //! state, addresses, owner's uid and inode.
@@ -35,11 +36,14 @@
 //! - Strong form, in addition: once the lifecycle code verified the
 //!   Syncthing process that holds the data lock, and while that process
 //!   lives (same pid, user and start time), it holds each of them open
-//!   (`fd/<n>` is `socket:[inode]`). When it has exited, the base form
-//!   applies until the next verification.
+//!   (`fd/<n>` is `socket:[inode]`). Credentialed TCP also requires its
+//!   descriptor for the established server socket, with a nonzero inode
+//!   and the exact reversed endpoint pair. When it has exited, the base form
+//!   applies only to keyless health until the next verification.
 //!
 //! The transport (`http.rs`) reads both tables once before it connects and
-//! once after; both reads of both tables must succeed. It writes on the
+//! after the connect. While accept is pending it makes at most six post-connect
+//! checks. Both tables must be readable in each check. It writes on the
 //! connection only when that table's listeners passed both times, in the
 //! same form, and were the same sockets. A change of form (the verified
 //! process exited, or the first check had none) is no proof: the
@@ -114,6 +118,8 @@ pub enum Refusal {
     Foreign,
     /// The verified process does not hold a listener.
     NotHeld,
+    /// The kernel has not published the accepted socket or its descriptor yet.
+    AcceptPending,
     /// The connection leaves this host (only HTTPS proves a remote peer).
     Remote,
     /// The listeners differ between the two checks.
@@ -193,6 +199,7 @@ pub struct Check {
     source: Box<dyn Source>,
     uid: u32,
     owner: Mutex<Option<Owner>>,
+    require_owner: bool,
 }
 
 impl Check {
@@ -201,12 +208,20 @@ impl Check {
             source,
             uid,
             owner: Mutex::new(None),
+            require_owner: false,
         }
     }
 
     /// This process's tables and descriptors, checked against its own user.
     pub fn system() -> Check {
         Check::new(Box::new(System), rustix::process::getuid().as_raw())
+    }
+
+    pub fn for_daemon(owner: Owner) -> Self {
+        let mut check = Self::system();
+        check.set_owner(owner);
+        check.require_owner = true;
+        check
     }
 
     /// Requires the strong form from now on, while `owner` lives. A later
@@ -275,6 +290,7 @@ impl Check {
     /// same sockets both times. A wildcard listener here proves nothing
     /// about a connection that left this host, nor a listener of one table
     /// about a connection the other table's listener took.
+    #[cfg(test)]
     pub fn proven(
         &self,
         local: SocketAddr,
@@ -282,6 +298,16 @@ impl Check {
         before: &Before,
         late: Late,
     ) -> Result<(), Refusal> {
+        self.proven_inodes(local, peer, before, late).map(drop)
+    }
+
+    pub fn proven_inodes(
+        &self,
+        local: SocketAddr,
+        peer: SocketAddr,
+        before: &Before,
+        late: Late,
+    ) -> Result<Vec<u64>, Refusal> {
         ended(self.compare(local, peer, before, late), late)
     }
 
@@ -291,7 +317,7 @@ impl Check {
         peer: SocketAddr,
         before: &Before,
         late: Late,
-    ) -> Result<(), Refusal> {
+    ) -> Result<Vec<u64>, Refusal> {
         let taken = before.taken.as_ref().map_err(|refusal| *refusal)?;
         let (here, there) = (canonical(local.ip()), canonical(peer.ip()));
         if !there.is_loopback() && here != there {
@@ -305,28 +331,23 @@ impl Check {
                     && same(row.local, peer)
                     && same(row.remote, local)
                 {
+                    if !self.allowed(row.uid) {
+                        return Err(Refusal::Foreign);
+                    }
+                    let accepted =
+                        (row.state == ESTABLISHED && row.inode != 0).then_some(row.inode);
                     match server {
-                        // The kernel repeats a row when the table grows during
-                        // the read: one table's rows of this connection are one
-                        // socket, and each must show an allowed user.
-                        Some((seen, uid)) if seen == table => {
-                            if !self.allowed(uid) || !self.allowed(row.uid) {
-                                return Err(Refusal::Foreign);
-                            }
+                        Some((seen, _)) if seen != table => return Err(Refusal::Ambiguous),
+                        Some((_, first)) if self.require_owner && first != accepted => {
+                            return Err(Refusal::Changed);
                         }
-                        Some(_) => return Err(Refusal::Ambiguous),
-                        None => server = Some((table, row.uid)),
+                        _ => server = Some((table, accepted)),
                     }
                 }
             }
         }
-        let (table, uid) = server.ok_or(Refusal::NotFound)?;
-        // Before the server accepts it, the row still shows the user of the
-        // listener that took it.
-        if !self.allowed(uid) {
-            return Err(Refusal::Foreign);
-        }
-        let (form, inodes) = taken
+        let (table, accepted) = server.ok_or(Refusal::NotFound)?;
+        let (form, mut inodes) = taken
             .proofs
             .iter()
             .find(|(address, _)| same(*address, peer))
@@ -342,7 +363,10 @@ impl Check {
         if form != form_now {
             return Err(Refusal::FormChanged);
         }
-        Ok(())
+        if self.require_owner {
+            inodes.push(accepted.ok_or(Refusal::AcceptPending)?);
+        }
+        Ok(inodes)
     }
 
     /// Whether the listener behind a connected Unix socket proves the target.
@@ -359,7 +383,8 @@ impl Check {
             match self.source.holds(owner, &[], late) {
                 Ok(Holding::All) if peer.pid == owner.pid => {}
                 Ok(Holding::All | Holding::NotAll) => return Err(Refusal::NotHeld),
-                Ok(Holding::Gone) => {}
+                Ok(Holding::Gone) if !self.require_owner => {}
+                Ok(Holding::Gone) => return Err(Refusal::NotHeld),
                 Err(error) => return Err(unreadable(&error)),
             }
         }
@@ -429,7 +454,8 @@ impl Check {
         };
         match self.source.holds(owner, &inodes, late) {
             Ok(Holding::All) => Ok((Form::Strong, inodes)),
-            Ok(Holding::Gone) => Ok((Form::Base, inodes)),
+            Ok(Holding::Gone) if !self.require_owner => Ok((Form::Base, inodes)),
+            Ok(Holding::Gone) => Err(Refusal::NotHeld),
             Ok(Holding::NotAll) => Err(Refusal::NotHeld),
             Err(error) => Err(unreadable(&error)),
         }
@@ -588,7 +614,26 @@ fn read_bounded(reader: impl Read, late: Late) -> io::Result<String> {
 /// Whether the descriptor directory `fds` holds a socket with each of
 /// `inodes`. At most `MAX_DESCRIPTORS` entries (`FileTooLarge`), checking
 /// `late` between them (`TimedOut`).
-fn scan(fds: &rustix::fd::OwnedFd, inodes: &[u64], late: Late) -> io::Result<bool> {
+pub(super) fn descriptors(
+    process: &File,
+    inodes: &[u64],
+    late: Late,
+) -> io::Result<Option<Vec<(u32, u64)>>> {
+    let fds = openat(
+        process,
+        "fd",
+        OFlags::RDONLY | OFlags::DIRECTORY | OFlags::CLOEXEC,
+        Mode::empty(),
+    )?;
+    scan(&fds, inodes, late)
+}
+
+fn scan(
+    fds: &rustix::fd::OwnedFd,
+    inodes: &[u64],
+    late: Late,
+) -> io::Result<Option<Vec<(u32, u64)>>> {
+    let mut found = Vec::new();
     let mut missing: Vec<u64> = inodes.to_vec();
     for (index, entry) in Dir::read_from(fds)?.enumerate() {
         if missing.is_empty() {
@@ -615,11 +660,28 @@ fn scan(fds: &rustix::fd::OwnedFd, inodes: &[u64], late: Late) -> io::Result<boo
             .strip_prefix(b"socket:[")
             .and_then(|rest| rest.strip_suffix(b"]"))
             .and_then(|digits| std::str::from_utf8(digits).ok()?.parse::<u64>().ok())
+            && missing.contains(&inode)
         {
+            let fd = entry
+                .file_name()
+                .to_str()
+                .ok()
+                .and_then(|name| name.parse().ok())
+                .ok_or(io::ErrorKind::InvalidData)?;
+            found.push((fd, inode));
             missing.retain(|&wanted| wanted != inode);
         }
     }
-    Ok(missing.is_empty())
+    Ok(missing.is_empty().then_some(found))
+}
+
+/// A kept connection only needs its recorded descriptor slots checked.
+pub(super) fn still_holds(process: &File, sockets: &[(u32, u64)], late: Late) -> bool {
+    sockets.iter().all(|(fd, ino)| {
+        !late()
+            && readlinkat(process, format!("fd/{fd}"), Vec::new())
+                .is_ok_and(|target| target.to_bytes() == format!("socket:[{ino}]").as_bytes())
+    }) && !late()
 }
 
 /// The real tables and `/proc/<pid>`.
@@ -658,12 +720,10 @@ impl Source for System {
             Ok(false) => return Ok(Holding::Gone),
             Err(error) => return gone(error),
         }
-        let flags = OFlags::RDONLY | OFlags::DIRECTORY | OFlags::CLOEXEC;
-        let fds = match openat(&dir, "fd", flags, Mode::empty()) {
-            Ok(fds) => fds,
-            Err(errno) => return gone(errno.into()),
+        let all = match descriptors(&dir, inodes, late) {
+            Ok(found) => found.is_some(),
+            Err(error) => return gone(error),
         };
-        let all = scan(&fds, inodes, late)?;
         // The descriptors must be the verified process's, not a successor's.
         match same(&dir) {
             Ok(true) => {}
@@ -964,6 +1024,75 @@ mod tests {
             .unwrap()
             .started;
         Owner { pid, started }
+    }
+
+    #[test]
+    fn authenticated_unix_peer_refuses_a_departed_owner_and_accepts_its_verified_successor() {
+        let socket = File::open("/dev/null").unwrap();
+        let peer = Credentials { pid: 8, uid: me() };
+        for (owner, holding, expected) in [
+            (7, Holding::Gone, Err(Refusal::NotHeld)),
+            (7, Holding::All, Err(Refusal::NotHeld)),
+            (8, Holding::All, Ok(())),
+        ] {
+            let mut check = check(Fake::default().credentials(Ok(peer)).holding(Ok(holding)));
+            check.require_owner = true;
+            check.set_owner(Owner {
+                pid: owner,
+                started: 9,
+            });
+            assert_eq!(check.unix(socket.as_fd(), &on_time), expected);
+        }
+    }
+
+    #[test]
+    fn authenticated_tcp_pins_the_accepted_socket_for_this_tuple() {
+        let peer = local(8384);
+        let client = local(50000);
+        let proc = scratch("accepted-socket");
+        let process = File::open(&proc).unwrap();
+        let fds = proc.join("fd");
+        std::fs::create_dir(&fds).unwrap();
+        for (slot, inode) in [(3, 11), (4, 54), (5, 55)] {
+            std::os::unix::fs::symlink(format!("socket:[{inode}]"), fds.join(slot.to_string()))
+                .unwrap();
+        }
+        for (state, accepted_inode) in [(SYN_RECV, 0), (ESTABLISHED, 0), (ESTABLISHED, 53)] {
+            let tcp = [
+                listening("127.0.0.1", 8384, me(), 11),
+                row(peer, local(50001), ESTABLISHED, me(), 54),
+                row(client, peer, ESTABLISHED, me(), 55),
+                row(peer, client, state, me(), accepted_inode),
+            ]
+            .concat();
+            let mut check = check(Fake::new(&tcp, "").holding(Ok(Holding::All)));
+            check.require_owner = true;
+            check.set_owner(Owner {
+                pid: 17,
+                started: 93,
+            });
+            let before = check.before(&[peer], &on_time);
+            let proof = check.proven_inodes(client, peer, &before, &on_time);
+            if accepted_inode == 0 {
+                assert!(proof.is_err());
+                continue;
+            }
+            let inodes = proof.unwrap();
+            assert!(
+                super::descriptors(&process, &inodes, &on_time)
+                    .unwrap()
+                    .is_none()
+            );
+            let accepted = fds.join("6");
+            std::os::unix::fs::symlink("socket:[53]", &accepted).unwrap();
+            let slots = super::descriptors(&process, &inodes, &on_time)
+                .unwrap()
+                .unwrap();
+            assert!(still_holds(&process, &slots, &on_time));
+            std::fs::remove_file(accepted).unwrap();
+            assert!(!still_holds(&process, &slots, &on_time));
+        }
+        std::fs::remove_dir_all(proc).unwrap();
     }
 
     #[test]
@@ -2621,7 +2750,9 @@ mod tests {
     fn a_process_with_more_descriptors_than_the_bound_is_no_proof() {
         let held = |count: usize, wanted: u64| {
             let (directory, fds) = descriptors(&count.to_string(), count, &[41, 42]);
-            let result = scan(&fds, &[wanted], &on_time).map_err(|error| error.kind());
+            let result = scan(&fds, &[wanted], &on_time)
+                .map(|slots| slots.is_some())
+                .map_err(|error| error.kind());
             std::fs::remove_dir_all(&directory).unwrap();
             result
         };
@@ -2643,7 +2774,7 @@ mod tests {
             scan(&fds, &[43], &after_three).map_err(|error| error.kind()),
             Err(io::ErrorKind::TimedOut)
         );
-        assert_eq!(scan(&fds, &[43], &on_time).map_err(|e| e.kind()), Ok(false));
+        assert_eq!(scan(&fds, &[43], &on_time).map_err(|e| e.kind()), Ok(None));
         std::fs::remove_dir_all(&directory).unwrap();
     }
 }

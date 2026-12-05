@@ -84,7 +84,9 @@
 //!   (`core/listener.rs`). TCP: the connection stays on this host, and the
 //!   listeners of the table (`/proc/net/tcp` or `tcp6`) that took it belong
 //!   to this user or root and are held by the verified lock owner while it
-//!   lives, the same sockets before and after the connect. Unix socket:
+//!   lives, the same sockets before and after the connect. A credentialed
+//!   write also requires its descriptor for the exact accepted TCP socket
+//!   and its executable must still match the installed program. Unix socket:
 //!   `SO_PEERCRED` names this user or root, and the verified lock owner
 //!   while it lives. Otherwise the error code is `unverified`, and the
 //!   connections kept open are not used again.
