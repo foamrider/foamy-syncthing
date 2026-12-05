@@ -1,5 +1,11 @@
 # Changelog
 
+## 1.5.2
+
+- Reopening the shell during installation keeps Install disabled while the
+  terminal holds the installer lock. A failed status check keeps the current
+  installation active until the next valid check confirms it has finished.
+
 ## 1.5.1
 
 - The installer checks the service that systemd loaded before starting

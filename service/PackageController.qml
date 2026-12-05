@@ -16,9 +16,20 @@ QtObject {
   property string executablePath: ""
   // The leftover file that keeps an "incomplete" installation from installing.
   property string blockingPath: ""
+  // The installer's lock as the last valid check reported it.
   property bool operationRunning: false
   property bool refreshing: false
-  property bool packageActionRunning: false
+  // The detached installer terminal, one phase at a time:
+  // - "idle": no installer is known to run.
+  // - "awaitingTerminal": Install launched a terminal and no valid check has
+  //   seen its lock yet. Only the poll deadline ends it.
+  // - "running": a valid check saw the installer's lock held, from our
+  //   terminal or one that ran before this controller started (a shell
+  //   reload). Only a valid check that reports the lock released ends it.
+  // A failed or malformed check is no evidence either way and changes no
+  // phase; a lock seen after the deadline is still adopted.
+  readonly property string phase: _phase
+  readonly property bool packageActionRunning: _phase !== "idle"
   property string packageStatus: ""
   // A failed check stays until a check succeeds: a check asked for while one
   // runs starts right after it, so clearing the failure when a check starts
@@ -27,7 +38,7 @@ QtObject {
   readonly property string packageError: _installError || _checkError
   property string _checkError: ""
   property string _installError: ""
-  property bool _operationSeen: false
+  property string _phase: "idle"
   property bool _statusRefreshPending: false
   property string _statusOutput: ""
   property string _statusErrorOutput: ""
@@ -37,7 +48,7 @@ QtObject {
 
   signal statusApplied
 
-  readonly property bool canInstall: state === "missing" && !refreshing && !packageActionRunning
+  readonly property bool canInstall: _phase === "idle" && state === "missing" && !operationRunning && !refreshing
 
   function updateStatus() {
     if (refreshing) {
@@ -59,41 +70,56 @@ QtObject {
       _checkError = FoamyI18n.t("Could not read Syncthing installation status")
       return
     }
-    var nextState = String(data.state || "")
-    if (["existing", "incomplete", "missing"].indexOf(nextState) < 0) {
+    var nextState = data && typeof data.state === "string" ? data.state : ""
+    // operationRunning must be a boolean: a check that cannot say whether
+    // the installer holds its lock must not end or start an installation.
+    if (["existing", "incomplete", "missing"].indexOf(nextState) < 0 || typeof data.operationRunning !== "boolean") {
       _checkError = FoamyI18n.t("Syncthing installation status is invalid")
       return
     }
     state = nextState
     executablePath = String(data.executable || "")
     blockingPath = nextState === "incomplete" && typeof data.blocking === "string" ? data.blocking.slice(0, 4096) : ""
-    operationRunning = data.operationRunning === true
+    operationRunning = data.operationRunning
     reconcilePackageOperation()
     statusApplied()
   }
 
+  // Called with each valid check only.
   function reconcilePackageOperation() {
-    if (packageActionRunning && operationRunning)
-      _operationSeen = true
-    if (!packageActionRunning || !_operationSeen || operationRunning)
+    if (operationRunning) {
+      if (_phase !== "running")
+        _enterPhase("running")
+    } else if (_phase === "running") {
+      _enterPhase("idle")
+      packageStatus = FoamyI18n.t("Installation terminal closed")
+      packageMessageTimer.restart()
+    }
+  }
+
+  // The one place the phase changes. Polling runs while an installer is
+  // awaited or running, so a release is seen while Syncthing is online too.
+  function _enterPhase(next) {
+    _phase = next
+    if (next === "idle") {
+      operationPollTimer.stop()
       return
-    packageActionRunning = false
-    packageStatus = FoamyI18n.t("Installation terminal closed")
-    _operationSeen = false
-    operationPollTimer.stop()
-    packageMessageTimer.restart()
+    }
+    if (next === "running")
+      _installError = ""
+    packageMessageTimer.stop()
+    packageStatus = FoamyI18n.t("Complete installation in the Omarchy terminal")
+    if (next === "awaitingTerminal")
+      operationPollTimer.ticks = 0
+    operationPollTimer.start()
   }
 
   function install() {
     if (!canInstall)
       return
-    packageActionRunning = true
     _checkError = ""
     _installError = ""
-    packageStatus = FoamyI18n.t("Complete installation in the Omarchy terminal")
-    operationPollTimer.ticks = 0
-    _operationSeen = false
-    operationPollTimer.start()
+    _enterPhase("awaitingTerminal")
     Quickshell.execDetached(["bash", helperPath, "install"])
   }
 
@@ -112,11 +138,11 @@ QtObject {
     onTriggered: {
       ticks++
       root.updateStatus()
-      if (ticks >= 10 && !root._operationSeen) {
-        stop()
-        root.packageActionRunning = false
-        root.packageStatus = ""
+      if (ticks >= 10 && root._phase === "awaitingTerminal") {
+        // The error first: it is there when packageActionRunning goes false.
         root._installError = FoamyI18n.t("The installation terminal did not start")
+        root._enterPhase("idle")
+        root.packageStatus = ""
       }
     }
   }
