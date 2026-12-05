@@ -1205,11 +1205,17 @@ class LifecycleTests(CoreTest):
         core = self.core(start=False, systemctl=unit, flags=[*PLUGIN_FLAGS, "--probe-interval-seconds", "3600"])
         pending, release = threading.Event(), threading.Event()
 
-        def hold_poll(_handler, path):
-            if path == "/rest/events":
-                pending.set()
-                release.wait()
-            return False
+        def hold_poll(handler, path):
+            if path != "/rest/events":
+                return False
+            # The body uses the long-poll deadline once headers have arrived.
+            handler.send_response(200)
+            handler.send_header("Content-Length", "2")
+            handler.end_headers()
+            pending.set()
+            release.wait()
+            handler.wfile.write(b"[]")
+            return True
 
         # An event failure can mark a snapshot stale or start its own unit inspection.
         # Keep one poll in flight so the explicit requests drive the ownership transitions.
