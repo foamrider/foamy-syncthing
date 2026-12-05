@@ -29,6 +29,8 @@
   "Add folder": "Legg til mappe",
   "Syncthing unavailable": "Syncthing er utilgjengelig",
   "Waiting for the local service": "Venter på den lokale tjenesten",
+  "Syncthing not verified": "Syncthing er ikke bekreftet",
+  "Couldn't verify what is listening on Syncthing's address, so the API key wasn't sent": "Kunne ikke bekrefte hva som lytter på Syncthings adresse, så API-nøkkelen ble ikke sendt",
   "Syncing stopped": "Synkronisering er stoppet",
   "Start syncing to reconnect": "Start synkronisering for å koble til igjen",
   "Needs attention": "Trenger tilsyn",

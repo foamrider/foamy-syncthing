@@ -1,6 +1,24 @@
 # Changelog
 
-## Unreleased
+## 1.5.0
+
+- Before sending the GUI API key over plain HTTP, verify that the local
+  Syncthing daemon holds the selected data lock and owns the connection.
+  The check also runs on requests that reuse a connection. Health probes
+  carry no key. If the helper cannot verify the daemon, the popup shows
+  "Syncthing not verified". For a nondefault instance, select its config
+  or use HTTPS with its pinned GUI certificate. Remote instances need HTTPS.
+  After a package upgrade, restart the daemon if the popup still shows
+  "Syncthing not verified".
+- Install Syncthing only when nothing customizes its user service: the
+  install button's check now looks for a `syncthing.service` unit file,
+  drop-in or `.wants/`, `.requires/` or `.upholds/` entry in every directory
+  the user manager loads units from (not only `~/.config/systemd/user`), and
+  after the package install the script enables the unit only when systemd
+  loaded the package's own `/usr/lib/systemd/user/syncthing.service` under
+  its own name and nothing adds to it, and checks again once it runs.
+  Before, a leftover unit or drop-in in another directory was enabled and
+  started.
 
 - Show where the keys are: after an arrow key the tab, row or header
   button with the cursor (Settings too, with foamy-kit 0.16), and the

@@ -6,8 +6,7 @@ a counting stub for the install probe.
 
   python3 tests/runtime.py
 
-The host is Omarchy 4.5, the installed /usr/share/omarchy/shell
-(FOAMY_HOST_45 picks another 4.5 tree).
+The kit selects the configured test shell or the installed release.
 
 Checks: one service and one settings leader for three bars, and a new leader
 when the first bar goes, whose settings reach the core as `configure`; the
@@ -73,8 +72,6 @@ import threading
 from pathlib import Path
 
 KIT = Path(os.environ.get("FOAMY_KIT", Path.home() / "GitHub/Personal/foamy-kit"))
-# Set before the harness reads them.
-os.environ.setdefault("FOAMY_HOST_45", "/usr/share/omarchy/shell")
 sys.path.insert(0, str(KIT / "preview"))
 import harness  # noqa: E402
 
@@ -256,10 +253,10 @@ ShellRoot {
     check(onTab(0), "Up comes back to the tab row, on the open tab")
     view.moveRequested(1, 0)
     check(onTab(1) && view.tab === "folders", "→ moves to Devices without opening it: " + view.tab)
-    view.activateRequested()
+    view.activateRequested(Qt.NoModifier)
     check(view.tab === "devices" && view.rowCount === 2, "Enter opens Devices: " + view.tab)
     view.moveRequested(-1, 0)
-    view.activateRequested()
+    view.activateRequested(Qt.NoModifier)
     check(onTab(0) && view.tab === "folders", "← and Enter open Folders again: " + view.tab)
     view.moveRequested(0, 1)
     if (tabs)
@@ -1117,9 +1114,23 @@ ShellRoot {
         expect(function() { return !service.refreshing }, 10000, "plural-key filename summary", function() {
           check(detail && detail.text === "%1 devices",
                 "synced filename matching plural catalog key stays literal: " + JSON.stringify(detail && detail.text))
-          languageChoice.setText("en\n")
-          rewrite(function(state) { delete state.activity })
-          expect(function() { return Kit.FoamyI18n.language === "en" }, 10000, "English restored", openFolders)
+          // The core refused the listener on Syncthing's address: a state of its own.
+          rewrite(function(state) {
+            delete state.activity
+            state.connection = { online: false, phase: "error", error: { code: "unverified", message: "Syncthing endpoint could not be verified" } }
+          })
+          check(service.refresh(), "unverified refresh starts")
+          expect(function() { return !service.online && !service.refreshing }, 10000, "an unverified endpoint", function() {
+            check(title && title.text === "Syncthing er ikke bekreftet" && detail && detail.text === ""
+                  && view.errorText === "Kunne ikke bekrefte hva som lytter på Syncthings adresse, så API-nøkkelen ble ikke sendt",
+                  "the unverified endpoint reads in Norwegian: " + JSON.stringify([title && title.text, detail && detail.text, view.errorText]))
+            rewrite(function(state) { state.connection = { online: true, phase: "online", fresh: true } })
+            check(service.refresh(), "the endpoint is back refresh starts")
+            expect(function() { return service.online && !service.refreshing }, 10000, "the endpoint is back", function() {
+              languageChoice.setText("en\n")
+              expect(function() { return Kit.FoamyI18n.language === "en" }, 10000, "English restored", openFolders)
+            })
+          })
         })
       })
     })
@@ -1888,7 +1899,9 @@ def run(
         # Any QML warning from the plugin's own files fails the run too.
         warnings = [line for line in lines if "WARN" in line and "/plugin/" in line and "/plugin/kit/" not in line]
         checks = [line.split("FOAMY CHECKS")[1].strip() for line in lines if "FOAMY CHECKS" in line]
-        label = f"{host}{' crash' if crash else ''}{' blocked' if blocked else ''}{' ' + name if name else ''}"
+        label = (
+            f"{runner.host_name}{' crash' if crash else ''}{' blocked' if blocked else ''}{' ' + name if name else ''}"
+        )
         left = bus.survivors()
         if left:
             warnings.append(f"FOAMY FAIL the folder chooser's helper outlived the run (pid {left})")
@@ -1941,7 +1954,7 @@ def run_live(host):
         )
         systemctl = work / "systemctl.json"
         binary = runner.base / "bin" / "syncthing"
-        binary.symlink_to("/usr/bin/python3")
+        core_harness.install_fixture_executable(binary)
         unit = {
             "LoadState": "loaded",
             "ActiveState": "active",
@@ -1950,7 +1963,7 @@ def run_live(host):
             "ExecStart": ["/usr/bin/syncthing", "serve", "--no-browser"],
         }
         defaults = {key: runner.env[key] for key in ("HOME", "XDG_STATE_HOME", "XDG_CONFIG_HOME")}
-        unit_process = core_harness.fake_unit_process(work, binary, unit, defaults)
+        unit_process = core_harness.fake_unit_process(work, binary, unit, defaults, syncthing)
         (work / "paths").write_text(core_harness.PATHS)
         systemctl.write_text(json.dumps(unit))
         for name in ("STCONFDIR", "STHOMEDIR"):
@@ -1967,7 +1980,7 @@ def run_live(host):
         warnings = [line for line in lines if "WARN" in line and "/plugin/" in line and "/plugin/kit/" not in line]
         warnings += [f"FOAMY FAIL host command ran: {line}" for line in runner.host_commands()]
         checks = [line.split("FOAMY CHECKS")[1].strip() for line in lines if "FOAMY CHECKS" in line]
-        label = f"{host} live"
+        label = f"{runner.host_name} live"
         if runner.ok and not warnings:
             print(f"{label}: runtime passed ({checks[0] if checks else '?'} checks)")
             runner.cleanup()
@@ -1982,16 +1995,17 @@ def run_live(host):
         shutil.rmtree(work, ignore_errors=True)
 
 
+host = harness.test_host()
 status = 0
 # A dark theme with a dim red, for the error line's contrast check.
-if not run("4.5", SHELL, theme=KIT / "tests/fixtures/themes/dim-red.toml"):
+if not run(host, SHELL, theme=KIT / "tests/fixtures/themes/dim-red.toml"):
     status = 1
-if not run("4.5", CRASH_SHELL, crash=True):
+if not run(host, CRASH_SHELL, crash=True):
     status = 1
-if not run("4.5", BLOCKED_SHELL, blocked=True):
+if not run(host, BLOCKED_SHELL, blocked=True):
     status = 1
 if not run(
-    "4.5",
+    host,
     SERVICE_SHELL,
     snapshot=service_snapshot,
     env={"FAKE_CORE_FAIL": json.dumps(SERVICE_FAILURES)},
@@ -1999,26 +2013,26 @@ if not run(
     probe_fail=True,
 ):
     status = 1
-if not run("4.5", CHOOSER_SHELL, env={"FOAMY_TEST_MISSING_TIMEOUT": "1"}, name="failed start"):
+if not run(host, CHOOSER_SHELL, env={"FOAMY_TEST_MISSING_TIMEOUT": "1"}, name="failed start"):
     status = 1
-if not run("4.5", MISSING_SHELL, missing_helper=True, name="missing helper"):
+if not run(host, MISSING_SHELL, missing_helper=True, name="missing helper"):
     status = 1
 if not run(
-    "4.5",
+    host,
     CHOOSER_SHELL,
     env={"FAKE_PICKER_PATH": "/home/me/" + "A folder with a long name/" * 4 + "Music"},
     name="chooser path",
 ):
     status = 1
 # Omarchy's default dark theme, from the host the run already uses.
-if not run("4.5", HERO_SHELL, theme="/usr/share/omarchy/themes/tokyo-night/colors.toml", name="hero"):
+if not run(host, HERO_SHELL, theme="/usr/share/omarchy/themes/tokyo-night/colors.toml", name="hero"):
     status = 1
-if not run("4.5", SETTINGS_SHELL, name="settings"):
+if not run(host, SETTINGS_SHELL, name="settings"):
     status = 1
-if not run("4.5", HUNG_PROBE_SHELL, probe_hang=True, name="hung probe"):
+if not run(host, HUNG_PROBE_SHELL, probe_hang=True, name="hung probe"):
     status = 1
-if not run("4.5", HUNG_PROBE_TEARDOWN_SHELL, probe_hang=True, name="hung probe teardown"):
+if not run(host, HUNG_PROBE_TEARDOWN_SHELL, probe_hang=True, name="hung probe teardown"):
     status = 1
-if not run_live("4.5"):
+if not run_live(host):
     status = 1
 sys.exit(status)

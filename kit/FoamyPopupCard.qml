@@ -1,11 +1,11 @@
-// foamy-kit 0.17.1 faaa5d90ab037506d776a0551201016f369cdf36feaa4f2c3590df157d71b465 — do not edit; change foamy-kit and run sync
+// foamy-kit 0.18.1 04a78f5ab2e8450aa707bcb811de24010477397fc8e8b962f7d2498e9d9443b7 — do not edit; change foamy-kit and run sync
 import QtQuick
 import qs.Commons as Commons
 import qs.Ui
 
 // The foamy xdg-popup card (menus, hover cards): the host's qs.Ui.PopupCard
 // with the foamy radius and border applied from outside, the same way
-// FoamyPopup wraps KeyboardPanel. 4.5 places it by bar.barSizeFor/barSize,
+// FoamyPopup wraps KeyboardPanel. The host places it by bar.barSizeFor/barSize,
 // grows it from 0.97 and mirrors it in RTL.
 //
 // API (everything PopupCard has: anchorItem, bar, owner, open, centerOnBar,

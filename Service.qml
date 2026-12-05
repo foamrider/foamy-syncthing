@@ -46,7 +46,10 @@ QtObject {
   readonly property string phase: core.starting ? "core-starting" : core.incompatible ? "core-incompatible" : core.unavailable && !core.running ? "core-unavailable" : String(connection.phase || "discovering")
   readonly property bool online: core.protocolReady && connection.online === true
   property bool refreshing: false
-  readonly property string lastError: core.lastError || String(connection.error && connection.error.message || "")
+  // The core sent nothing to the listener on Syncthing's address: it could not
+  // prove that listener is Syncthing (native/src/core/listener.rs).
+  readonly property bool endpointUnverified: core.protocolReady && String(connection.error && connection.error.code || "") === "unverified"
+  readonly property string lastError: core.lastError || (endpointUnverified ? root.tr("Couldn't verify what is listening on Syncthing's address, so the API key wasn't sent") : String(connection.error && connection.error.message || ""))
   readonly property string recoveryWarning: core.starting ? root.tr("Starting the native core") : Facade.truncated(truncation) ? root.tr("Some Syncthing items exceed panel limits; use the Web UI for the hidden entries") : ""
   readonly property string baseUrl: String(webUi.url || "")
   readonly property string localDeviceId: String(identity.deviceId || "")
@@ -140,6 +143,8 @@ QtObject {
       return root.tr("Finding Syncthing")
     if (phase === "loading")
       return root.tr("Reading status")
+    if (phase === "error" && endpointUnverified)
+      return root.tr("Syncthing not verified")
     if (phase === "error" || phase === "core-unavailable" || phase === "core-incompatible")
       return root.tr("Syncthing unavailable")
     if (folderProblemCount > 0)

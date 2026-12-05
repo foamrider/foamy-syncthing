@@ -17,7 +17,7 @@
 //! systemd expands `$NAME`, `${NAME}` and `$$` only when it starts the unit.
 
 use std::cell::Cell;
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::fs::{self, File};
 use std::io;
 use std::os::unix::fs::MetadataExt;
@@ -31,6 +31,7 @@ use foamy_helper::io::{read_limited, read_limited_string};
 use rustix::fs::{AtFlags, Dir, Mode, OFlags, StatxFlags, open, openat, statat, statx};
 use serde::Deserialize;
 
+use super::discovery::{EndpointPaths, parse_endpoint_paths};
 use super::gocompat::{base, clean, join};
 use super::types::{Lifecycle, MAX_IDENTIFIER, bounded};
 
@@ -278,6 +279,19 @@ pub struct Observation {
 }
 
 impl Observation {
+    /// An exited process cannot identify a later HTTP response, even if
+    /// the preceding manager inspection timed out before its first reply.
+    pub fn discard_departed(&mut self, revoke: &dyn Fn(Revocation)) {
+        if self.verified.as_ref().is_some_and(|known| {
+            owner_identity_lost(known.lock.started, Instant::now() + SHOW_TIMEOUT, || {
+                same_user_process(known.lock.owner)
+            })
+        }) {
+            self.revoke(Revocation::UnitChanged);
+            revoke(Revocation::UnitChanged);
+        }
+    }
+
     pub fn conflicts_with_device(&self, device: &str) -> bool {
         self.verified
             .as_ref()
@@ -294,6 +308,14 @@ impl Observation {
 
     pub fn has_verified_daemon(&self) -> bool {
         self.verified.is_some()
+    }
+
+    /// The verified data lock's owner, for the listener check's strong form.
+    pub fn listener_owner(&self) -> Option<super::listener::Owner> {
+        self.verified.as_ref().map(|known| super::listener::Owner {
+            pid: known.lock.owner,
+            started: known.lock.started,
+        })
     }
 
     // A reported stop or replacement invalidates the old owner even if the
@@ -449,7 +471,7 @@ pub fn probe(
     // across its reply. This evidence is independent of the unit's launch arguments.
     if stopped && let Some(api) = &authenticated {
         if let Err(error) = api.confirm(inspection) {
-            if !error.code.is_outage() {
+            if error.code.distrusts() {
                 invalidate(observation, Revocation::External);
             }
             return (state, Some(error));
@@ -614,7 +636,7 @@ pub fn probe(
             && let Some(before) = candidate.idle_monitor(former.pid, inspection.deadline)
         {
             if let Err(error) = api.confirm(inspection) {
-                if !error.code.is_outage() {
+                if error.code.distrusts() {
                     invalidate(observation, Revocation::External);
                 }
                 return (state, Some(error));
@@ -1335,7 +1357,7 @@ fn lock_path_matches(
 
 // A pinned proc directory can outlive the task. ENOENT and ESRCH on its
 // process records prove disappearance; permission and read limits do not.
-fn disappeared(error: &io::Error) -> bool {
+pub(super) fn disappeared(error: &io::Error) -> bool {
     matches!(
         rustix::io::Errno::from_io_error(error),
         Some(rustix::io::Errno::NOENT | rustix::io::Errno::SRCH)
@@ -1343,12 +1365,12 @@ fn disappeared(error: &io::Error) -> bool {
 }
 
 #[derive(PartialEq)]
-struct ProcessIdentity {
+pub(super) struct ProcessIdentity {
     parent: u32,
-    started: u64,
+    pub(super) started: u64,
 }
 
-fn live_process(dir: &File) -> io::Result<Option<ProcessIdentity>> {
+pub(super) fn live_process(dir: &File) -> io::Result<Option<ProcessIdentity>> {
     let stat = openat(dir, "stat", OFlags::RDONLY | OFlags::CLOEXEC, Mode::empty())?;
     let stat = read_limited_string(File::from(stat), MAX_SHOW_OUTPUT as u64)?;
     // comm can contain spaces and ')'. State, PPid and starttime are fields 3, 4 and 22.
@@ -1368,13 +1390,287 @@ fn live_process(dir: &File) -> io::Result<Option<ProcessIdentity>> {
 }
 
 fn flock_owner(record: &str, inode: u64) -> Option<u32> {
+    let (pid, number) = exclusive_flock(record)?;
+    (number == inode).then_some(pid)
+}
+
+fn exclusive_flock(record: &str) -> Option<(u32, u64)> {
     let mut fields = record.split_ascii_whitespace().skip(1);
     if !fields.by_ref().take(3).eq(["FLOCK", "ADVISORY", "WRITE"]) {
         return None;
     }
     let owner = fields.next()?.parse().ok()?;
     let (_, number) = fields.next()?.rsplit_once(':')?;
-    (number.parse::<u64>().ok()? == inode && fields.eq(["0", "EOF"])).then_some(owner)
+    fields
+        .eq(["0", "EOF"])
+        .then_some((owner, number.parse().ok()?))
+}
+
+/// Local evidence for credential delivery. This is independent of both HTTP
+/// and the unit's authorization to start or stop a service.
+pub(super) struct EndpointDaemon {
+    pub owner: super::listener::Owner,
+    pub process: File,
+    executable_path: std::path::PathBuf,
+    executable: fs::Metadata,
+    lock: fs::Metadata,
+    lock_path: std::path::PathBuf,
+    descriptor: u32,
+    default_environment: Option<BTreeMap<String, String>>,
+}
+
+impl EndpointDaemon {
+    pub fn resolved_default(&self) -> bool {
+        self.default_environment.is_some()
+    }
+
+    pub fn find(paths: &EndpointPaths, previous: Option<&Self>, deadline: Instant) -> Option<Self> {
+        let executable = super::gocompat::look_path("syncthing")?;
+        Self::find_in(
+            Path::new("/proc"),
+            Path::new(&executable),
+            paths,
+            previous,
+            deadline,
+        )
+    }
+
+    pub(super) fn find_in(
+        proc_root: &Path,
+        installed: &Path,
+        paths: &EndpointPaths,
+        previous: Option<&Self>,
+        deadline: Instant,
+    ) -> Option<Self> {
+        if paths.config.is_empty() {
+            return None;
+        }
+        let executable = fs::metadata(installed).ok()?;
+        let locks =
+            read_limited_string(File::open(proc_root.join("locks")).ok()?, 512 << 10).ok()?;
+        let uid = rustix::process::getuid().as_raw();
+        let lock_at = |path: &Path| {
+            fs::symlink_metadata(path)
+                .ok()
+                .filter(|lock| lock.is_file() && lock.uid() == uid)
+        };
+        let reported = paths
+            .lock
+            .as_deref()
+            .and_then(|path| Some((path, lock_at(path)?)));
+        let mut entries_left = 4096;
+        let mut info_left = 8;
+        let candidates = locks.lines().filter_map(exclusive_flock);
+        // Try the discovered inode before looking up any unrelated process.
+        let preferred = reported.iter().flat_map(|(path, lock)| {
+            candidates
+                .clone()
+                .filter(move |(_, ino)| *ino == lock.ino())
+                .map(move |(pid, _)| (pid, Some(*path)))
+        });
+        // A holder may have several flocks. Its argv identifies at most one
+        // custom data directory for this config, so inspect each owner once.
+        let mut seen = BTreeSet::new();
+        let others = (!paths.default_only)
+            .then(|| candidates.clone())
+            .into_iter()
+            .flatten()
+            .filter(|(pid, _)| seen.insert(*pid))
+            .map(|(pid, _)| (pid, None));
+        // Ignore unrelated applications without spending one of the sixteen
+        // Syncthing inspections on them. Cap those cheap proc lookups too.
+        let mut can_resolve = true;
+        let mut remaining_daemons = 16;
+        for (pid, known_path) in preferred.chain(others).take(256) {
+            if remaining_daemons == 0 || Instant::now() >= deadline {
+                return None;
+            }
+            let Ok(process) = File::open(proc_root.join(pid.to_string())) else {
+                continue;
+            };
+            if !process.metadata().is_ok_and(|meta| meta.uid() == uid) {
+                continue;
+            }
+            let Ok(exe) = statat(&process, "exe", AtFlags::empty()) else {
+                continue;
+            };
+            if (exe.st_dev, exe.st_ino) != (executable.dev(), executable.ino()) {
+                continue;
+            }
+            remaining_daemons -= 1;
+            let Some((lock_path, default_environment)) =
+                daemon_lock(&process, &paths.config, known_path)
+            else {
+                continue;
+            };
+            if paths.default_only && Some(lock_path.as_path()) != known_path {
+                continue;
+            }
+            let Some(lock) = lock_at(&lock_path) else {
+                continue;
+            };
+            let Some(task) = live_process(&process).ok().flatten() else {
+                continue;
+            };
+            let mut search = DescriptorSearch {
+                lock: &lock,
+                deadline,
+                entries_left,
+                info_left,
+            };
+            let descriptor = search.find(&process, pid, None, &|| {});
+            entries_left = search.entries_left;
+            info_left = search.info_left;
+            let Some(descriptor) = descriptor else {
+                continue;
+            };
+            let daemon = Self {
+                owner: super::listener::Owner {
+                    pid,
+                    started: task.started,
+                },
+                process,
+                lock,
+                descriptor,
+                lock_path,
+                executable_path: installed.to_path_buf(),
+                executable: executable.clone(),
+                default_environment,
+            };
+            if daemon.matches_launch(paths, previous, &mut can_resolve, deadline)
+                && daemon.current(deadline)
+            {
+                return Some(daemon);
+            }
+        }
+        None
+    }
+
+    fn matches_launch(
+        &self,
+        paths: &EndpointPaths,
+        previous: Option<&Self>,
+        can_resolve: &mut bool,
+        deadline: Instant,
+    ) -> bool {
+        let Some(environment) = &self.default_environment else {
+            return true;
+        };
+        // A later filesystem restore can change a new launch's default. Reuse
+        // earlier evidence only while this owner, lock and environment still match.
+        if previous.is_some_and(|p| {
+            p.owner == self.owner
+                && p.default_environment.as_ref() == Some(environment)
+                && p.current(deadline)
+        }) {
+            return true;
+        }
+        // At most one paths subprocess per dial, after the actual lock check.
+        if !std::mem::take(can_resolve) {
+            return false;
+        }
+        let Some(command) = paths_command(&self.executable_path, environment, None) else {
+            return false;
+        };
+        let Some((config, lock)) = Inspection::until(deadline).read(command, parse_endpoint_paths)
+        else {
+            return false;
+        };
+        if config != paths.config || lock != self.lock_path || !Path::new(&config).is_file() {
+            return false;
+        }
+        // A command run now cannot distinguish two plausible startup configs.
+        super::discovery::candidate_config_paths(|k| {
+            environment.get(k).cloned().unwrap_or_default()
+        })
+        .iter()
+        .all(|p| *p == config || matches!(Path::new(p).try_exists(), Ok(false)))
+    }
+
+    /// Check the fixed descriptor slot on every write, including idle reuse.
+    pub fn current(&self, deadline: Instant) -> bool {
+        let check = || {
+            let path = fs::symlink_metadata(&self.lock_path).ok()?;
+            let installed = fs::metadata(&self.executable_path).ok()?;
+            let exe = statat(&self.process, "exe", AtFlags::empty()).ok()?;
+            if (path.dev(), path.ino()) != (self.lock.dev(), self.lock.ino())
+                || (installed.dev(), installed.ino())
+                    != (self.executable.dev(), self.executable.ino())
+                || (exe.st_dev, exe.st_ino) != (installed.dev(), installed.ino())
+                || live_process(&self.process).ok()??.started != self.owner.started
+            {
+                return None;
+            }
+            DescriptorSearch {
+                lock: &self.lock,
+                deadline,
+                entries_left: 0,
+                info_left: 1,
+            }
+            .find(&self.process, self.owner.pid, Some(self.descriptor), &|| {})
+        };
+        Instant::now() < deadline && check().is_some() && Instant::now() < deadline
+    }
+}
+
+/// Explicit directory pairs identify the data lock directly. With defaults,
+/// only the discovered lock is eligible, pending resolution in the owner's
+/// launch environment after its descriptor has been verified.
+fn daemon_lock(
+    process: &File,
+    selected: &str,
+    reported: Option<&Path>,
+) -> Option<(std::path::PathBuf, Option<BTreeMap<String, String>>)> {
+    let bytes = proc_records(process, "cmdline")?;
+    let argv: Vec<String> = std::str::from_utf8(&bytes)
+        .ok()?
+        .split('\0')
+        .map(str::to_owned)
+        .collect();
+    if reported.is_none() && !daemon_mode(&argv) {
+        return None;
+    }
+    let home = directory_option(&argv, &["--home", "-H"]).ok()?;
+    let config = directory_option(&argv, &["--config", "-C"]).ok()?;
+    let data = directory_option(&argv, &["--data", "-D"]).ok()?;
+    // A native daemon can receive its directories from the launcher or from
+    // Syncthing's directory variables. Only inspect its environment if needed.
+    let environment;
+    let (config, data) = match (home, config, data) {
+        (Some(home), None, None) => (home, home),
+        (None, Some(config), Some(data)) => (config, data),
+        (None, config, data) => {
+            let bytes = proc_records(process, "environ")?;
+            environment = directory_environment(bytes.split(|&b| b == 0))?.into_supported()?;
+            let value = |key| {
+                environment
+                    .get(key)
+                    .map(String::as_str)
+                    .filter(|v| !v.is_empty())
+            };
+            match (
+                value("STHOMEDIR"),
+                config.or(value("STCONFDIR")),
+                data.or(value("STDATADIR")),
+            ) {
+                (None, None, None) => return Some((reported?.to_owned(), Some(environment))),
+                (Some(home), None, None) => (home, home),
+                (None, Some(config), Some(data)) => (config, data),
+                _ => return None,
+            }
+        }
+        _ => return None,
+    };
+    if !config.starts_with('/') || !data.starts_with('/') {
+        return None;
+    }
+    // Match Syncthing's filepath.Join for both explicit launch directories.
+    (join(&[config, "config.xml"]) == selected).then(|| {
+        (
+            std::path::PathBuf::from(join(&[data, "syncthing.lock"])),
+            None,
+        )
+    })
 }
 
 struct DescriptorSearch<'a> {
@@ -1623,6 +1919,17 @@ fn service_config_path(
     if fs::canonicalize(&binary).ok()? != fs::canonicalize(program).ok()? {
         return None;
     }
+    inspection.read(
+        paths_command(Path::new(&binary), environment, data_directory)?,
+        super::discovery::parse_config_path,
+    )
+}
+
+fn paths_command(
+    binary: &Path,
+    environment: &BTreeMap<String, String>,
+    data_directory: Option<&str>,
+) -> Option<Bounded> {
     if !environment.get("HOME")?.starts_with('/')
         || environment
             .values()
@@ -1637,7 +1944,7 @@ fn service_config_path(
     if let Some(dir) = data_directory {
         command = command.env("STDATADIR", dir);
     }
-    inspection.read(command.arg("paths"), super::discovery::parse_config_path)
+    Some(command.arg("paths"))
 }
 
 #[cfg(test)]

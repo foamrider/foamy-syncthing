@@ -8,10 +8,12 @@ import fcntl
 import json
 import os
 import select
+import shutil
 import sys
 import threading
 import time
 import unittest
+from contextlib import contextmanager
 from pathlib import Path
 from urllib.parse import parse_qs, quote, urlsplit
 
@@ -596,7 +598,8 @@ class FolderActionTests(CoreTest):
         core.finish()
 
     def test_actions_need_syncthing_online(self):
-        core = self.core(start=False)
+        # A stopped Syncthing has no listener left, so the daemon holds no copy.
+        core = self.core(start=False, hold_listener=False)
         core.syncthing.close()
         core.start()
         state = core.ready()["state"]
@@ -688,7 +691,10 @@ class LifecycleTests(CoreTest):
         self.assertNotIn(b"Canary", core.raw + core.stderr)
 
     def test_a_unit_for_another_config_is_external(self):
-        core, _ = self.folder_core(systemctl={"ExecStart": ["/usr/bin/syncthing", "serve", "--home=/srv/other"]})
+        # The GUI stays authenticated while the inspected unit changes its config.
+        core, _ = self.folder_core(
+            tls=True, systemctl={"ExecStart": ["/usr/bin/syncthing", "serve", "--home=/srv/other"]}
+        )
         lifecycle = core.ready()["state"]["lifecycle"]
         self.assertEqual(
             (lifecycle["targetMatch"], lifecycle["classification"], lifecycle["canControl"]), (False, "external", False)
@@ -739,7 +745,7 @@ class LifecycleTests(CoreTest):
         core.finish()
 
     def test_short_equals_directory_is_relative(self):
-        core, _ = self.folder_core()
+        core, _ = self.folder_core(tls=True)
         core.ready()
         home = str(core.config_dir)
         argv = ["/usr/bin/syncthing", "serve"]
@@ -798,7 +804,10 @@ class LifecycleTests(CoreTest):
         restored.write_bytes(core.config_path.read_bytes())
         core.env["FAKE_SYNCTHING_CONFIG"] = str(restored)
         core.start()
-        self.assertEqual(controls(core.ready()["state"]["lifecycle"]), EXTERNAL)
+        state = core.ready()["state"]
+        self.assertEqual(controls(state["lifecycle"]), EXTERNAL)
+        self.assertEqual(state["connection"].get("error"), UNVERIFIED)
+        self.assertFalse(core.syncthing.calls("GET", "/rest/system/status"))
         result = core.action("lifecycle.stop", "restored")
         self.assertEqual(result["error"]["code"], "lifecycle_forbidden")
         core.syncthing.down = lambda: True
@@ -928,9 +937,10 @@ class LifecycleTests(CoreTest):
     def home_core(self, name):
         """A core, not started yet, whose Syncthing home is `name` in its
         temporary HOME (found through STHOMEDIR)."""
-        core = self.core(start=False)
+        core = self.core(start=False, tls=True)
         home = core.home / name
         home.mkdir()
+        (core.config_dir / "https-cert.pem").rename(home / "https-cert.pem")
         core.config_path.rename(home / "config.xml")
         core.syncthing.state["paths"]["config"] = str(home / "config.xml")
         core.env["STHOMEDIR"] = str(home)
@@ -1030,7 +1040,7 @@ class LifecycleTests(CoreTest):
         # not parse, so its unit gets no controls, even when that string
         # names the selected directory. syncthing without options runs the
         # default configuration and keeps its controls.
-        core, _ = self.folder_core()
+        core, _ = self.folder_core(tls=True)
         core.ready()
         home = str(core.config_dir)
         self.assert_unit_controls(
@@ -1198,11 +1208,40 @@ class LifecycleTests(CoreTest):
         core.syncthing.down = lambda: core.systemctl_state()["ActiveState"] == "inactive"
         self.assertTrue(core.action("lifecycle.start", "restart")["ok"])
 
+    @contextmanager
+    def managed_core_with_pending_poll(self, unit=None):
+        core = self.core(
+            start=False, tls=True, systemctl=unit, flags=[*PLUGIN_FLAGS, "--probe-interval-seconds", "3600"]
+        )
+        pending, release = threading.Event(), threading.Event()
+
+        def hold_poll(handler, path):
+            if path != "/rest/events":
+                return False
+            # The body uses the long-poll deadline once headers have arrived.
+            handler.send_response(200)
+            handler.send_header("Content-Length", "2")
+            handler.end_headers()
+            pending.set()
+            release.wait()
+            handler.wfile.write(b"[]")
+            return True
+
+        # An event failure can mark a snapshot stale or start its own unit inspection.
+        # Keep one poll in flight so the explicit requests drive the ownership transitions.
+        core.syncthing.before_reply = hold_poll
+        try:
+            core.start()
+            self.assertEqual(controls(core.ready()["state"]["lifecycle"]), MANAGED)
+            self.assertTrue(pending.wait(5), "the core did not request events")
+            core.syncthing.before_reply = None
+            yield core
+        finally:
+            release.set()
+
     def test_external_lock_owner_after_monitor_worker_exit(self):
         for reaped, disable_unit in ((False, False), (True, False), (True, True)):
-            with self.subTest(reaped=reaped, disable_unit=disable_unit):
-                core = self.core(flags=[*PLUGIN_FLAGS, "--probe-interval-seconds", "3600"])
-                self.assertEqual(controls(core.ready()["state"]["lifecycle"]), MANAGED)
+            with self.subTest(reaped=reaped, disable_unit=disable_unit), self.managed_core_with_pending_poll() as core:
                 fixture_worker(core.unit_process, b"exit")
                 if reaped:
                     fixture_worker(core.unit_process, b"reap")
@@ -1229,21 +1268,57 @@ class LifecycleTests(CoreTest):
                 core.request("shutdown", "done")
                 core.finish()
 
-    def test_shutdown_after_the_last_worker_reply_still_allows_start(self):
-        core = self.core(flags=[*PLUGIN_FLAGS, "--probe-interval-seconds", "3600"])
+    def test_start_stays_available_after_the_offline_event_retry(self):
+        core = self.core(start=False, flags=[*PLUGIN_FLAGS, "--probe-interval-seconds", "1"])
+        core.syncthing.close_connections = True
+        core.start()
         self.assertEqual(controls(core.ready()["state"]["lifecycle"]), MANAGED)
+        finish_unit(core.unit_process)
+        core.unit_process = None
+        unit = dict(core.systemctl_state(), ActiveState="inactive", MainPID=0)
+        core.systemctl_path.write_text(json.dumps(unit))
+        core.syncthing.close()
+        core.request("refresh", "stopped")
+        self.assertTrue(core.latest_state()["lifecycle"]["canStart"])
+        # The next scheduled lifecycle probe runs only after the event poll.
+        # Change a visible property so we can wait for that specific observation.
+        unit = dict(core.systemctl_state(), ActiveState="failed")
+        core.systemctl_path.write_text(json.dumps(unit))
+        state = core.snapshot(lambda s: s["lifecycle"]["activeState"] == "failed")["state"]
+        self.assertEqual(state["connection"]["error"]["code"], "connection")
+        self.assertTrue(state["lifecycle"]["canStart"])
+
+    def test_shutdown_after_the_last_worker_reply_still_allows_start(self):
+        core = self.core(start=False, flags=[*PLUGIN_FLAGS, "--probe-interval-seconds", "3600"])
+        polling = threading.Event()
         exited = threading.Event()
+        finish_paths = threading.Event()
+        self.addCleanup(exited.set)
+        self.addCleanup(finish_paths.set)
 
         def last_reply(_handler, path):
-            if path == "/rest/system/paths" and not exited.is_set():
+            if path == "/rest/events":
+                polling.set()
+                return exited.wait(10)
+            if path == "/rest/system/paths" and polling.is_set() and not exited.is_set():
                 fixture_worker(core.unit_process, b"exit")
                 exited.set()
-                return False
+                return not finish_paths.wait(10)
             return exited.is_set()
 
         core.syncthing.before_reply = last_reply
-        core.request("refresh", "last-reply")
-        self.assertTrue(exited.is_set())
+        core.start()
+        self.assertEqual(controls(core.ready()["state"]["lifecycle"]), MANAGED)
+        self.assertTrue(polling.wait(10))
+        core.send({"v": 2, "type": "refresh", "id": "last-reply"})
+        # The outstanding poll observes the shutdown before the final paths reply
+        # reaches the refresh. Keep that newer connection observation visible.
+        self.assertTrue(exited.wait(10))
+        core.snapshot(lambda state: not state["connection"]["fresh"])
+        finish_paths.set()
+        result = core.wait_for(lambda frame: frame["type"] == "result" and frame["id"] == "last-reply")
+        self.assertTrue(result["ok"], result.get("error"))
+        self.assertFalse(core.latest_state()["connection"]["fresh"])
         self.assertFalse(core.latest_state()["lifecycle"]["canControl"])
         core.set_systemctl({"ActiveState": "inactive"})
         core.syncthing.before_reply = None
@@ -1252,7 +1327,7 @@ class LifecycleTests(CoreTest):
         self.assertEqual(core.calls().count(["systemctl", "--user", "start", UNIT]), 1)
 
     def test_a_live_worker_can_give_its_last_reply_after_unlock(self):
-        core = self.core(flags=[*PLUGIN_FLAGS, "--probe-interval-seconds", "3600"])
+        core = self.core(tls=True, flags=[*PLUGIN_FLAGS, "--probe-interval-seconds", "3600"])
         self.assertEqual(controls(core.ready()["state"]["lifecycle"]), MANAGED)
         fixture_worker(core.unit_process, b"unlock")
         with (core.home / "syncthing.lock").open("rb") as other:
@@ -1270,7 +1345,7 @@ class LifecycleTests(CoreTest):
     def test_replacement_worker_can_answer_after_unlock(self):
         for when in ("before-confirmation", "during-confirmation", "reaped-during-confirmation"):
             with self.subTest(when=when):
-                core = self.core(flags=[*PLUGIN_FLAGS, "--probe-interval-seconds", "3600"])
+                core = self.core(tls=True, flags=[*PLUGIN_FLAGS, "--probe-interval-seconds", "3600"])
                 self.assertEqual(controls(core.ready()["state"]["lifecycle"]), MANAGED)
                 fixture_worker(core.unit_process, b"exit")
                 fixture_worker(core.unit_process, b"reap")
@@ -1325,10 +1400,11 @@ class LifecycleTests(CoreTest):
             ("activating", True, True, True),
             ("activating", True, True, False),
         ):
-            with self.subTest(mode=mode, remove_lock=remove_lock, reaped=reaped, expire=expire):
-                unit = {"ExecStart": ["/usr/bin/syncthing", "serve", "--no-restart"]} if mode == "direct" else {}
-                core = self.core(systemctl=unit, flags=[*PLUGIN_FLAGS, "--probe-interval-seconds", "3600"])
-                self.assertEqual(controls(core.ready()["state"]["lifecycle"]), MANAGED)
+            unit = {"ExecStart": ["/usr/bin/syncthing", "serve", "--no-restart"]} if mode == "direct" else {}
+            with (
+                self.subTest(mode=mode, remove_lock=remove_lock, reaped=reaped, expire=expire),
+                self.managed_core_with_pending_poll(unit) as core,
+            ):
                 unit = core.systemctl_state()
                 process = core.unit_process
                 if remove_lock:
@@ -1353,7 +1429,11 @@ class LifecycleTests(CoreTest):
                     if mode == "activating":
                         unit.update(ActiveState="activating", MainPID=0)
                 if expire:
-                    core.systemctl_path.write_text(json.dumps(dict(unit, after_show={"show_delay": 60})))
+                    # Delay even the first show in the two CI cases. Status can arrive
+                    # before any new manager reply has retired the departed identity.
+                    first_show = remove_lock and (mode == "activating" or (mode == "worker" and not reaped))
+                    delay = {"show_delay": 60} if first_show else {"after_show": {"show_delay": 60}}
+                    core.systemctl_path.write_text(json.dumps(dict(unit, **delay)))
                     result = core.action("lifecycle.stop", "expired")
                     self.assertEqual(result.get("error", {}).get("code"), "lifecycle_timeout", result)
                     self.assertNotIn(["systemctl", "--user", "stop", UNIT], core.calls())
@@ -1643,7 +1723,13 @@ class LifecycleTests(CoreTest):
     def test_expired_probe_preserves_only_uncontradicted_evidence(self):
         for case in ("preflight", "confirmation", "device", "unit", "argv", "wrapper", "inode", "unlocked"):
             with self.subTest(case=case):
-                core = self.core(start=False, flags=[*PLUGIN_FLAGS, "--probe-interval-seconds", "3600"])
+                # Keep the delayed authenticated HTTP leg reachable when this case
+                # deliberately removes the local lock proof.
+                core = self.core(
+                    start=False,
+                    tls=case in ("inode", "unlocked"),
+                    flags=[*PLUGIN_FLAGS, "--probe-interval-seconds", "3600"],
+                )
                 if case in ("inode", "unlocked"):
                     core.set_systemctl({"ExecStart": ["/usr/bin/syncthing", "serve", "--home", str(core.config_dir)]})
                 core.start()
@@ -1715,7 +1801,7 @@ class LifecycleTests(CoreTest):
     def test_expired_probe_cannot_undo_auth_or_path_revocation(self):
         for changed in ("authorization", "lock-path"):
             with self.subTest(changed=changed):
-                core = self.core(start=False, flags=[*PLUGIN_FLAGS, "--probe-interval-seconds", "3600"])
+                core = self.core(start=False, tls=True, flags=[*PLUGIN_FLAGS, "--probe-interval-seconds", "3600"])
                 core.set_systemctl({"ExecStart": ["/usr/bin/syncthing", "serve", "--home", str(core.config_dir)]})
                 core.start()
                 self.assertEqual(controls(core.ready()["state"]["lifecycle"]), MANAGED)
@@ -1931,13 +2017,18 @@ class LifecycleTests(CoreTest):
     def test_a_flatpak_configuration_gets_no_service_control(self):
         # Discovery falls back to SyncThingy's Flatpak config; the native
         # syncthing.service must never count as its unit.
-        core = self.core(start=False)
+        core = self.core(start=False, tls=True)
+        core.write_config(tls=False, address=core.syncthing.address)
         flatpak = core.home / ".var/app/com.github.zocker_160.SyncThingy/config/syncthing/config.xml"
         flatpak.parent.mkdir(parents=True)
+        (core.config_dir / "https-cert.pem").rename(flatpak.parent / "https-cert.pem")
         core.config_path.rename(flatpak)
+        (core.home / "syncthing.lock").rename(flatpak.parent / "syncthing.lock")
+        core.syncthing.state["paths"].update(config=str(flatpak), lockFile=str(flatpak.parent / "syncthing.lock"))
         core.start()
         state = core.ready()["state"]
         self.assertTrue(state["connection"]["online"], state["connection"])
+        self.assertEqual(state["connection"]["endpoint"], "https://" + core.syncthing.address)
         lifecycle = state["lifecycle"]
         self.assertEqual(lifecycle["targetMatch"], False)
         self.assertEqual(controls(lifecycle), ("external", False, False))
@@ -2006,6 +2097,10 @@ class ArgumentTests(CoreTest):
         other = core.home / "elsewhere" / "config.xml"
         other.parent.mkdir()
         core.config_path.rename(other)
+        core.set_systemctl(
+            {"Environment": [f"STHOMEDIR={other.parent}"], "fixture_lock": str(other.parent / "syncthing.lock")}
+        )
+        core.syncthing.state["paths"].update(config=str(other), lockFile=str(other.parent / "syncthing.lock"))
         core.flags = ["--config", str(other), "--expected-device-id", " " + LOCAL_ID + " "]
         core.start()
         state = core.ready()["state"]
@@ -2030,6 +2125,7 @@ class ArgumentTests(CoreTest):
         second.parent.mkdir(parents=True)
         second.write_text("<configuration/>")
         core.env["FAKE_SYNCTHING_CONFIG"] = str(core.config_path)
+        core.set_systemctl({"Environment": [f"STCONFDIR={core.config_dir}", f"STDATADIR={core.home}"]})
         core.start()
         self.assertTrue(core.ready()["state"]["connection"]["online"])
         self.assertIn(["syncthing", "paths"], core.calls())
@@ -2050,6 +2146,7 @@ class ArgumentTests(CoreTest):
         moved.mkdir()
         core.config_path.rename(moved / "config.xml")
         core.env["STHOMEDIR"] = str(moved)
+        core.set_systemctl({"Environment": [f"STHOMEDIR={moved}"], "fixture_lock": str(moved / "syncthing.lock")})
         core.start()
         self.assertTrue(core.ready()["state"]["connection"]["online"])
         core.request("shutdown", "2")
@@ -2085,6 +2182,26 @@ class ArgumentTests(CoreTest):
 
 
 class TlsTests(CoreTest):
+    def test_selected_gui_certificate_works_when_https_is_optional(self):
+        for source in ("explicit", "flatpak"):
+            for socket_name in (None, "gui.sock"):
+                with self.subTest(source=source, socket=socket_name):
+                    core = self.core(tls=True, start=False, unix_socket=socket_name)
+                    core.write_config(tls=False, address=core.syncthing.address)
+                    if source == "explicit":
+                        core.flags = ["--config", str(core.config_path)]
+                    else:
+                        profile = core.home / ".var/app/com.github.zocker_160.SyncThingy/config/syncthing"
+                        profile.parent.mkdir(parents=True)
+                        core.config_dir.rename(profile)
+                    core.start()
+                    state = core.ready()["state"]
+                    self.assertTrue(state["connection"]["online"], state["connection"])
+                    self.assertTrue(core.syncthing.calls("GET", "/rest/system/status"))
+                    core.request("shutdown", "done")
+                    core.finish()
+                    self.assert_secret_free(core)
+
     def test_pinned_certificate(self):
         core, _ = self.folder_core(tls=True)
         state = core.ready()["state"]
@@ -2107,6 +2224,27 @@ class TlsTests(CoreTest):
         core.request("shutdown", "1")
         core.finish()
 
+    def test_every_new_connection_checks_the_pin_before_the_key_is_sent(self):
+        core = self.core(tls=True, start=False)
+        core.syncthing.close_connections = True
+        core.start()
+        self.assertTrue(core.ready()["state"]["connection"]["online"])
+        # Syncthing now presents another certificate: the event loop's
+        # reconnects and a refresh fail their handshakes before any request.
+        other = fake_syncthing.make_certificate(str(core.home), "other")
+        core.syncthing.tls_context.load_cert_chain(*other)
+        result = core.request("refresh", "1")
+        self.assertEqual(
+            (result["ok"], result.get("error")),
+            (False, {"code": "tls", "message": "Syncthing TLS verification failed"}),
+        )
+        time.sleep(0.5)
+        mark = len(core.syncthing.calls())
+        time.sleep(2.5)
+        self.assertEqual(core.syncthing.calls()[mark:], [])
+        core.request("shutdown", "2")
+        core.finish()
+
     def test_plain_http_to_a_tls_server_fails_cleanly(self):
         core = self.core(tls=True, start=False)
         core.write_config(tls=False, address=core.syncthing.address)
@@ -2127,6 +2265,21 @@ DIAL_BOUND = 3.0
 
 
 class DeadlineTests(CoreTest):
+    def test_local_daemon_can_accept_after_a_short_gui_delay(self):
+        core = self.core(start=False)
+        server = core.syncthing.server
+        accept = server.finish_request
+
+        def accept_later(request, address):
+            # Model a busy GUI listener that publishes its accepted socket late.
+            time.sleep(0.25)
+            accept(request, address)
+
+        server.finish_request = accept_later
+        core.start()
+        connection = core.ready()["state"]["connection"]
+        self.assertTrue(connection["online"], connection)
+
     """A peer that trickles a reply a piece at a time (each piece well inside
     any per-read timeout) is cut off at Go's absolute bounds, over HTTP and
     HTTPS, and the requests queued behind it still run."""
@@ -2215,7 +2368,326 @@ class DeadlineTests(CoreTest):
         self.assert_secret_free(core)
 
 
+UNVERIFIED = {"code": "unverified", "message": "Syncthing endpoint could not be verified"}
+# `controls` of the running unit while its API can't be used (an outage).
+UNAVAILABLE = ("unit-active-api-unavailable", True, False)
+
+
+class ListenerTests(CoreTest):
+    """Plain HTTP on loopback: a request (and with it the API key) goes only
+    on a connection whose listener the kernel's socket table proves
+    (native/src/core/listener.rs). Here the fake closes every connection, so
+    each request connects, and is checked, anew. The cases a test can't make
+    for real (another user's listener, an unreadable table, a listener gone
+    between the checks) are the crate's tests in listener.rs."""
+
+    def test_default_launch_matches_selected_config_and_data_across_restart(self):
+        for explicit_url in (False, True):
+            with self.subTest(explicit_url=explicit_url):
+                core = self.core(start=False, unix_socket="gui.sock")
+                if explicit_url:
+                    credential = core.home / "credential"
+                    credential.write_text(API_KEY)
+                    credential.chmod(0o600)
+                    core.flags = ["--endpoint", str(core.home / "gui.sock"), "--credential-file", str(credential)]
+                other = core.home / "other config"
+                other_config = other / "syncthing/config.xml"
+                other_config.parent.mkdir(parents=True)
+                other_config.write_bytes(core.config_path.read_bytes())
+                core.set_systemctl({"Environment": [f"XDG_CONFIG_HOME={other}"]})
+                core.start()
+                self.assertEqual(core.ready()["state"]["connection"].get("error"), UNVERIFIED)
+                self.assertFalse(core.syncthing.calls("GET", "/rest/system/status"))
+                core.set_systemctl({})
+                self.assertTrue(core.request("refresh", "matching-launch")["ok"])
+                self.assertTrue(core.syncthing.calls("GET", "/rest/system/status"))
+
+    def test_default_data_resolution_is_bound_to_the_worker(self):
+        core = self.core(start=False, unix_socket="gui.sock")
+        core.syncthing.close_connections = True
+        core.flags = ["--config", str(core.config_path)]
+        # The installed fixture reports separate XDG data, and counts only
+        # resolutions run with the daemon's allowlisted directory environment.
+        (core.home / "paths").write_text(
+            "import os\n"
+            "from pathlib import Path\n"
+            "if 'FAKE_CALLS' not in os.environ:\n"
+            "    with Path('resolved').open('a') as calls: calls.write('1')\n"
+            "print('Configuration file:', Path(os.environ['XDG_STATE_HOME']) / 'syncthing/config.xml', sep='\\n')\n"
+            "print('Database location:', Path(os.environ.get('XDG_DATA_HOME', os.environ['HOME'])) / 'index-v2', sep='\\n')\n"
+        )
+        core.set_systemctl({"Environment": [f"XDG_DATA_HOME={core.home / 'other data'}"]})
+        core.start()
+        self.assertEqual(core.ready()["state"]["connection"].get("error"), UNVERIFIED)
+        self.assertFalse(core.syncthing.calls("GET", "/rest/system/status"))
+        core.set_systemctl({})
+        self.assertTrue(core.request("refresh", "matching-data")["ok"])
+        calls = core.home / "resolved"
+        previous = calls.read_text()
+        self.assertTrue(previous)
+        self.assertTrue(core.request("refresh", "same-worker")["ok"])
+        self.assertEqual(calls.read_text(), previous, "redialing this worker must reuse its verified directory pair")
+
+    def test_split_config_and_data_require_matching_local_evidence(self):
+        core = self.core(start=False)
+        directory = core.home / "separate data"
+        directory.mkdir()
+        lock = directory / "syncthing.lock"
+        core.flags = ["--config", str(core.config_path)]
+        core.syncthing.state["paths"]["lockFile"] = str(lock)
+
+        def launch(config):
+            core.set_systemctl(
+                {
+                    "fixture_lock": str(lock),
+                    "ExecStart": ["/usr/bin/syncthing", "serve", "--config", str(config), "--data", str(directory)],
+                }
+            )
+
+        launch(core.config_dir)
+        core.start()
+        self.assertTrue(core.ready()["state"]["connection"]["online"])
+        launch(core.home / "other config")
+        self.assertEqual(core.request("refresh", "different-config").get("error"), UNVERIFIED)
+        nested = core.config_dir / "nested"
+        nested.mkdir()
+        launch(nested / "..")
+        self.assertTrue(core.request("refresh", "same-config")["ok"])
+
+    def test_split_data_lock_after_unrelated_flocks(self):
+        core = self.core(start=False, unix_socket="gui.sock")
+        data = core.home / "separate data"
+        data.mkdir()
+        extras = core.home / "held files"
+        extras.mkdir()
+        files = {}
+        for index in range(24):
+            path = extras / str(index)
+            path.touch()
+            files[path.stat().st_ino] = path
+        core.flags = ["--config", str(core.config_path)]
+        core.set_systemctl(
+            {
+                "ExecStart": [
+                    "/usr/bin/syncthing",
+                    "serve",
+                    "--no-restart",
+                    "--config",
+                    str(core.config_dir),
+                    "--data",
+                    str(data),
+                ],
+                "Environment": [f"FIXTURE_EXTRA_LOCK_DIR={extras}"],
+                "fixture_lock": "worker.lock",
+            }
+        )
+        # Name the last fixture inode as the data lock, independent of kernel lock order.
+        owner = str(core.unit_process.pid)
+        ordered = []
+        with Path("/proc/locks").open() as locks:
+            for row in locks:
+                fields = row.split()
+                if fields[1:5] == ["FLOCK", "ADVISORY", "WRITE", owner]:
+                    inode = int(fields[5].rsplit(":", 1)[1])
+                    if inode in files:
+                        ordered.append(files[inode])
+        self.assertCountEqual(ordered, files.values())
+        lock = data / "syncthing.lock"
+        os.link(ordered[-1], lock)
+        core.syncthing.state["paths"]["lockFile"] = str(lock)
+        core.start()
+        self.assertTrue(core.ready()["state"]["connection"]["online"], "the custom data lock must remain usable")
+        self.assertTrue(core.syncthing.calls("GET", "/rest/system/status"))
+
+    def test_pooled_credentials_require_the_currently_installed_executable(self):
+        core = self.core(start=False)
+        binary = core.bin / "syncthing"
+        replacement = core.bin / "next"
+        original = core.bin / "original"
+        shutil.copy2(binary, replacement)
+        replacement.replace(binary)
+        os.link(binary, original)
+        core.set_systemctl({"ExecStart": ["/usr/bin/syncthing", "serve", "--no-restart"]})
+        core.start()
+        self.assertTrue(core.ready()["state"]["connection"]["online"])
+        core.syncthing.wait_polling()
+        self.assertTrue(core.action("folder.suggest-id", "warm")["ok"])
+        seen = len(core.syncthing.calls("GET", "/rest/svc/random/string"))
+        # A package upgrade can preserve the path and bytes while replacing the inode.
+        shutil.copy2(binary, replacement)
+        replacement.replace(binary)
+        result = core.action("folder.suggest-id", "changed")
+        self.assertEqual(result.get("error"), UNVERIFIED)
+        self.assertEqual(len(core.syncthing.calls("GET", "/rest/svc/random/string")), seen)
+        original.replace(binary)
+        self.assertTrue(core.request("refresh", "restored")["ok"])
+
+    def test_a_lock_holder_must_run_the_installed_executable(self):
+        core = self.core(start=False)
+        installed = core.bin / "syncthing"
+        # A separate executable inode gives the same paths reply. The old
+        # process still holds both the selected lock and the TCP listener.
+        replacement = core.bin / "replacement"
+        shutil.copy2(installed, replacement)
+        replacement.replace(installed)
+        core.start()
+        state = core.ready()["state"]
+        self.assertEqual(state["connection"].get("error"), UNVERIFIED)
+        self.assertFalse(core.syncthing.calls("GET", "/rest/system/status"))
+
+    def test_plaintext_requests_require_the_selected_daemon_lock(self):
+        for socket_name in (None, "gui.sock"):
+            with self.subTest(socket=socket_name):
+                core = self.core(start=False, unix_socket=socket_name)
+                fixture_worker(core.unit_process, b"unlock")
+                core.start()
+                state = core.ready()["state"]
+                self.assertEqual(state["connection"].get("error"), UNVERIFIED)
+                self.assertTrue(core.syncthing.calls("GET", "/rest/noauth/health"))
+                self.assertFalse(core.syncthing.calls("GET", "/rest/system/status"))
+                fixture_worker(core.unit_process, b"lock")
+                self.assertTrue(core.request("refresh", "locked")["ok"])
+                # The server keeps connections open. Losing the exclusive lock
+                # must also stop actions on a connection already in the idle pool.
+                fixture_worker(core.unit_process, b"unlock")
+                denied = core.action("folder.suggest-id", "released")
+                self.assertFalse(denied["ok"])
+                self.assertFalse(core.syncthing.calls("GET", "/rest/svc/random/string"))
+                self.assertEqual(core.request("refresh", "released-refresh").get("error"), UNVERIFIED)
+                core.request("shutdown", "done")
+                core.finish()
+
+    def test_a_verified_daemon_must_hold_the_listener_of_every_new_connection(self):
+        core = self.core(start=False)
+        core.syncthing.close_connections = True
+        core.start()
+        state = core.ready()["state"]
+        self.assertTrue(state["connection"]["online"], state["connection"])
+        self.assertEqual(controls(state["lifecycle"]), MANAGED)
+        # The verified daemon holds the listener: new connections keep working.
+        polls = lambda: len(core.syncthing.calls("GET", "/rest/events"))  # noqa: E731
+        first = polls()
+        deadline = time.monotonic() + 10
+        while polls() < first + 3 and time.monotonic() < deadline:
+            time.sleep(0.05)
+        self.assertGreaterEqual(polls(), first + 3, "the event loop stopped polling")
+        self.assertTrue(core.request("refresh", "1")["ok"])
+        self.assertTrue(core.latest_state()["connection"]["online"])
+        # It closes its copy, so another process serves the port: no new
+        # connection carries a request. The event loop's next connection
+        # fails the check, and the state says so at once.
+        fixture_worker(core.unit_process, b"drop-listener")
+        state = core.snapshot(lambda s: s["connection"].get("error") == UNVERIFIED, 5, "unverified")["state"]
+        self.assertFalse(state["connection"]["online"])
+        # Nothing answered, so nothing shows another daemon: once the
+        # refresh after it probed the unit, the unit stays under control, as
+        # in an outage, and no external classification is latched.
+        state = core.snapshot(lambda s: s["lifecycle"]["classification"] != "managed", 5, "probed unit")["state"]
+        self.assertEqual(state["connection"].get("error"), UNVERIFIED)
+        self.assertEqual(controls(state["lifecycle"]), UNAVAILABLE)
+        result = core.request("refresh", "2")
+        self.assertEqual((result["ok"], result.get("error")), (False, UNVERIFIED))
+        # An event poll sent before the drop may still be on its way.
+        time.sleep(0.5)
+        mark = len(core.syncthing.calls())
+        # Event retries back off 250 ms, 500 ms, 1 s: three more connections.
+        time.sleep(2.5)
+        self.assertEqual(core.syncthing.calls()[mark:], [])
+        # Once the unit stopped and nothing listens, Start is there again.
+        core.syncthing.close()
+        core.hold_listener = False
+        core.set_systemctl({"ActiveState": "inactive"})
+        core.request("refresh", "3")
+        state = core.latest_state()
+        self.assertEqual(state["connection"]["error"]["code"], "connection", state["connection"])
+        self.assertTrue(state["lifecycle"]["canStart"], state["lifecycle"])
+        core.request("shutdown", "4")
+        core.finish()
+        self.assert_secret_free(core)
+
+    def test_a_failed_check_is_shown_while_a_stop_runs(self):
+        core = self.core(start=False)
+        core.syncthing.close_connections = True
+        gate = core.home / "action-gate"
+        core.set_systemctl({"action_gate": str(gate)})
+        core.start()
+        state = core.ready()["state"]
+        self.assertTrue(state["connection"]["online"], state["connection"])
+        self.assertEqual(controls(state["lifecycle"]), MANAGED)
+        core.send({"v": 2, "type": "action", "id": "1", "action": "lifecycle.stop", "args": {}})
+        stopping = lambda: any(c[:3] == ["systemctl", "--user", "stop"] for c in core.calls())  # noqa: E731
+        deadline = time.monotonic() + 10
+        while not stopping() and time.monotonic() < deadline:
+            time.sleep(0.05)
+        self.assertTrue(stopping(), "the Stop never reached systemctl")
+        # The Stop waits for systemctl. The event loop's next connection
+        # fails the check, and the panel hears of it before the Stop ends.
+        fixture_worker(core.unit_process, b"drop-listener")
+        frame = core.wait_for(
+            lambda f: (
+                f["type"] == "result"
+                or (f["type"] == "snapshot" and f["state"]["connection"].get("error") == UNVERIFIED)
+            ),
+            5,
+            "unverified",
+        )
+        self.assertEqual(frame["type"], "snapshot", frame)
+        self.assertFalse(frame["state"]["connection"]["online"])
+        gate.touch()
+        result = core.wait_for(lambda f: f["type"] == "result" and f.get("id") == "1", 20, "result 1")
+        # The unit stopped; whatever the Stop concluded, the failed check stays shown.
+        self.assertIn("ok", result)
+        self.assertEqual(core.latest_state()["connection"].get("error"), UNVERIFIED)
+        core.request("shutdown", "2")
+        core.finish()
+        self.assert_secret_free(core)
+
+    def test_an_action_that_fails_the_check_shows_it_with_its_result(self):
+        core = self.core(start=False)
+        core.syncthing.close_connections = True
+        core.start()
+        state = core.ready()["state"]
+        self.assertTrue(state["connection"]["online"], state["connection"])
+        core.syncthing.wait_polling()
+        # The event loop's next poll waits, on a connection proven earlier.
+        polling, release = threading.Event(), threading.Event()
+
+        def hold(_, path):
+            if path == "/rest/events" and not release.is_set():
+                polling.set()
+                release.wait(10)
+            return False
+
+        core.syncthing.before_reply = hold
+        self.assertTrue(polling.wait(10), "the event loop stopped polling")
+        fixture_worker(core.unit_process, b"drop-listener")
+        result = core.action("folder.suggest-id", "1")
+        self.assertEqual((result["ok"], result.get("error")), (False, UNVERIFIED))
+        # The state said so before the result.
+        state = core.latest_state()
+        self.assertEqual(state["connection"].get("error"), UNVERIFIED, state["connection"])
+        self.assertFalse(state["connection"]["online"])
+        release.set()
+        core.request("shutdown", "2")
+        core.finish()
+        self.assert_secret_free(core)
+
+
 class UnixSocketTests(CoreTest):
+    def test_unverified_listener_cannot_offer_start_for_an_inactive_unit(self):
+        core = self.core(start=False, unix_socket="gui.sock")
+        core.syncthing.close_connections = True
+        core.start()
+        self.assertEqual(controls(core.ready()["state"]["lifecycle"]), MANAGED)
+        # The old worker still lives, but the Unix peer and unit state changed.
+        unit = dict(core.systemctl_state(), ActiveState="inactive")
+        core.systemctl_path.write_text(json.dumps(unit))
+        core.syncthing.server.socket.listen()
+        self.assertEqual(core.request("refresh", "unknown").get("error"), UNVERIFIED)
+        self.assertFalse(core.latest_state()["lifecycle"]["canStart"])
+        self.assertFalse(core.action("lifecycle.start", "unknown-peer")["ok"])
+        self.assertNotIn(["systemctl", "--user", "start", UNIT], core.calls())
+
     def test_an_escaped_unix_url_reaches_its_socket(self):
         # unix:///…/gui%20socket is the socket "gui socket" (Go's URL.Path is
         # decoded); the raw absolute path is taken as it is.
@@ -2235,6 +2707,31 @@ class UnixSocketTests(CoreTest):
                 self.assertNotIn("url", state["webUi"])
                 self.assertEqual(core.finish(), 0)
                 self.assert_secret_free(core)
+
+    def test_a_unix_socket_request_goes_only_to_the_verified_daemons_listener(self):
+        # The fixture daemon called listen() last, so the socket's peer
+        # credentials name it (native/src/core/listener.rs).
+        core = self.core(start=False, unix_socket="gui.sock")
+        core.syncthing.close_connections = True
+        core.write_config(address=core.syncthing.address)
+        core.start()
+        state = core.ready()["state"]
+        self.assertTrue(state["connection"]["online"], state["connection"])
+        self.assertEqual(controls(state["lifecycle"]), MANAGED)
+        self.assertTrue(core.request("refresh", "1")["ok"])
+        # Another process listens on it now: no new connection carries a request.
+        core.syncthing.server.socket.listen()
+        result = core.request("refresh", "2")
+        self.assertEqual((result["ok"], result.get("error")), (False, UNVERIFIED))
+        self.assertEqual(controls(core.latest_state()["lifecycle"]), UNAVAILABLE)
+        # An event poll sent before the change may still be on its way.
+        time.sleep(0.5)
+        mark = len(core.syncthing.calls())
+        time.sleep(2.5)
+        self.assertEqual(core.syncthing.calls()[mark:], [])
+        core.request("shutdown", "3")
+        core.finish()
+        self.assert_secret_free(core)
 
 
 class FailureTests(CoreTest):

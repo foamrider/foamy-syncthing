@@ -1,11 +1,11 @@
 pragma Singleton
-// foamy-kit 0.17.1 f2a3e36a230b58de6bd344d731525919d1e0388e00ca26c3106be65fe4cf47eb — do not edit; change foamy-kit and run sync
+// foamy-kit 0.18.1 5c1689028465d05e3d0775ce50cf4352522be3fa5d796269977ae42bac4b64d2 — do not edit; change foamy-kit and run sync
 import QtQuick
 
 // Once-per-shell coordination for one plugin.
 //
-// 4.5 draws one bar per monitor, so a bar widget's Panel.qml runs once per
-// screen. This singleton lives in the plugin's kit/ directory (registered in
+// Omarchy (4.5 and 4.6) draws one bar per monitor, so a bar widget's
+// Panel.qml runs once per screen. This singleton lives in the plugin's kit/ directory (registered in
 // kit/qmldir), and a qmldir singleton is created once per QML engine: every
 // bar instance of this plugin sees the same object, and other plugins have
 // their own copy. Instances join a named scope through FoamyMember; the first

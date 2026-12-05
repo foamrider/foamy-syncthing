@@ -7,7 +7,7 @@ add-folder controls and a start/stop switch for the Syncthing user service.
 
 ## Install
 
-Requires Omarchy 4.5 on **x86-64 or
+Requires Omarchy 4.5 or 4.6 on **x86-64 or
 ARM64 (aarch64) Linux**, systemd user services, Bash, `jq` and
 `wl-clipboard`. Opening a
 folder uses `uwsm-app` and `xdg-open`. **Choose an existing directory** opens
@@ -16,13 +16,26 @@ the helper asks it over the session bus).
 
 **Syncthing itself is not bundled.** Install `syncthing` and enable its user
 service, or use the popup's install button. That opens an Omarchy terminal
-that runs `omarchy pkg add syncthing`, then
-`systemctl --user enable --now syncthing.service`. It runs only when you
+that runs `omarchy pkg add syncthing`, then `systemctl --user daemon-reload`,
+checks what systemd loaded for `syncthing.service`, and runs
+`systemctl --user enable --now --no-reload syncthing.service`. It runs only when you
 press it, one install at a time (a lock in `$XDG_RUNTIME_DIR`, which the
-session must set). When Syncthing is missing but `~/.local/bin/syncthing` or
-a user `syncthing.service` is still there, the popup says "Installation
-needs cleanup" and names that file; Install stays off, so the plugin never
-replaces or enables a unit of yours. Disable any other Syncthing shell plugin before enabling this one.
+session must set). When Syncthing is missing but `~/.local/bin/syncthing`,
+a `syncthing.service` unit file, a drop-in for it (`syncthing.service.d/*.conf`
+or `service.d/*.conf`) or an entry in its `syncthing.service.wants/`,
+`.requires/` or `.upholds/` directory is in any directory your user manager
+loads units from (its `UnitPath`), the popup says "Installation needs
+cleanup" and names that file; Install stays off, so the plugin never
+replaces or enables a unit of yours. After the package install, the script
+enables and starts the unit only when systemd loaded exactly the package's
+`/usr/lib/systemd/user/syncthing.service` (owned by the `syncthing` package,
+not generated, no drop-in, no other name) and no drop-in or dependency entry
+has appeared; otherwise it stops and names what is in the way. It checks
+once more after the start, because only your own processes (or root) can
+change these files in between and the tools give no way to pin the checked
+unit; if something changed, it says what and leaves the running service to
+you.
+Disable any other Syncthing shell plugin before enabling this one.
 
 ```sh
 omarchy plugin add https://github.com/foamrider/foamy-syncthing.git --enable
@@ -34,6 +47,18 @@ asks the desktop's folder chooser for a directory (see [Native core](#native-cor
 plugin's helper isn't available for this CPU." and nothing retries.
 
 ## Use
+
+If the popup shows **Syncthing not verified** after a package upgrade, restart
+Syncthing so the running daemon uses the newly installed executable. For the
+standard user service, run `systemctl --user restart syncthing.service`.
+For SyncThingy (Flatpak) or an explicitly selected local configuration, the
+helper can use the GUI certificate next to `config.xml` to connect over TLS
+even when the GUI permits plain HTTP, including on a LAN address. If you supply
+only a plain `--endpoint` and a credential file, the helper matches the default
+configuration and data lock to the running daemon. If both the legacy and
+current config files exist, the helper can refuse plain HTTP because it cannot
+identify the config used at startup. Select the instance’s `config.xml` and
+its GUI certificate, or use its pinned HTTPS endpoint.
 
 - **Bar icon:** red when a folder has an error, is out of sync or has
   conflict files. Yellow when fewer devices than your warning threshold are
@@ -127,7 +152,27 @@ are one static Rust program with three subcommands:
   Syncthing's own `config.xml` and keeps it to itself: the key never reaches
   QML, process arguments, the environment, logs, snapshots or errors, and it
   is sent only to the selected Syncthing (never on the unauthenticated health
-  check, never across a redirect to another address). It runs the REST and
+  check, never across a redirect to another address). Over HTTPS the pinned
+  certificate proves that Syncthing. For plain HTTP, the helper first identifies the
+  installed Syncthing executable that holds the selected data directory's
+  exclusive `syncthing.lock`. It uses local paths and kernel records before
+  sending the first authenticated request. Separate `--config` and `--data`
+  directories work when local paths, the lock holder's launch arguments or its
+  directory environment identify both directories. For TCP, the connection
+  must stay on this host.
+  The lock holder must own the matching listeners across the connect and
+  hold the accepted server socket for that exact connection. For a Unix
+  socket, the peer credentials must name that process. Before each authenticated
+  write, the helper rechecks the installed executable, process, lock and
+  socket descriptors, including on kept connections. When proof is missing
+  the popup shows "Syncthing not verified". The health
+  probe carries no key. A matched inactive user unit can still be started
+  when its GUI is offline. Remote plain HTTP and local setups whose daemon
+  or data lock cannot be identified need HTTPS. The check reads at most 2 MiB and 16384 sockets of
+  each socket table, and connections that already ended (`TIME_WAIT`)
+  count too: another local user who opens many short connections can push
+  a table past that bound, and until it shrinks the core sends nothing and
+  shows "Syncthing not verified". It runs the REST and
   event-stream calls (loopback or a `unix://` GUI socket, with the GUI
   certificate `https-cert.pem` pinned when TLS is on), the folder actions, and
   `systemctl --user start|stop` for `syncthing.service` only.

@@ -15,6 +15,7 @@ import platform
 import queue
 import select
 import shutil
+import socket
 import subprocess
 import tempfile
 import threading
@@ -85,6 +86,11 @@ if args[:2] == ["--user", "show"]:
             value = " ".join('"' + entry + '"' if " " in entry else entry for entry in value)
         print(key + "=" + value)
 elif len(args) == 3 and args[0] == "--user" and args[1] in ("start", "stop"):
+    # "action_gate": a path; the Start or Stop waits (up to 30 s) until it exists.
+    gate = state.get("action_gate")
+    until = time.monotonic() + 30
+    while gate and not os.path.exists(gate) and time.monotonic() < until:
+        time.sleep(0.02)
     if state.get("fail_action"):
         print("Failed to " + args[1] + " unit: private-Canary-847", file=sys.stderr)
         sys.exit(1)
@@ -159,28 +165,58 @@ else:
         home = legacy if os.path.isfile(os.path.join(legacy, "config.xml")) else os.path.join(state, "syncthing")
     path = os.path.join(home, "config.xml")
 print("Configuration file:\n\t" + path + "\n")
+print("Database location:\n\t" + os.path.join(os.getcwd(), "index-v2") + "\n")
 """
 
 
 # In monitor mode only the direct child owns the lock. waitid lets tests observe its exit both
 # before and after the monitor reaps it, while the advertised MainPID stays live.
 SERVE = r"""
-import fcntl, os, sys, threading
+import fcntl, os, socket, sys, threading
+
+def hold_connections():
+    def hold(accepted, lifetime):
+        with socket.socket(fileno=accepted), socket.socket(fileno=lifetime) as until_close:
+            until_close.recv(1)
+
+    with socket.socket(fileno=int(os.environ['FIXTURE_CONNECTIONS'])) as channel:
+        while True:
+            data, fds, _, _ = socket.recv_fds(channel, 1, 2)
+            if not data:
+                return
+            threading.Thread(target=hold, args=fds, daemon=True).start()
 
 def worker():
+    extra_locks = []
+    if directory := os.environ.get('FIXTURE_EXTRA_LOCK_DIR'):
+        for name in os.listdir(directory):
+            file = open(os.path.join(directory, name), 'rb')
+            fcntl.flock(file, fcntl.LOCK_EX)
+            extra_locks.append(file)
+    if 'FIXTURE_CONNECTIONS' in os.environ:
+        threading.Thread(target=hold_connections, daemon=True).start()
+    if 'FIXTURE_LISTENER' in os.environ:
+        # Listen as Syncthing does: a Unix peer's SO_PEERCRED names the
+        # process that last called listen().
+        listener = socket.socket(fileno=os.dup(int(os.environ['FIXTURE_LISTENER'])))
+        listener.listen()
+        listener.close()
     with open(os.environ['FIXTURE_LOCK'], 'w') as lock:
         fcntl.flock(lock, fcntl.LOCK_EX)
         os.write(1, b'1')
         for cmd in sys.stdin.buffer:
             if cmd == b'exit\n':
                 return 1
-            fcntl.flock(lock, {b'unlock': fcntl.LOCK_UN, b'lock': fcntl.LOCK_EX}[cmd.strip()])
+            if cmd == b'drop-listener\n':
+                os.close(int(os.environ['FIXTURE_LISTENER']))
+            else:
+                fcntl.flock(lock, {b'unlock': fcntl.LOCK_UN, b'lock': fcntl.LOCK_EX}[cmd.strip()])
             os.write(1, b'1')
     return 0
 
 def monitor():
     while True:
-        child = os.posix_spawn('/usr/bin/python3', ['/usr/bin/python3', 'serve', 'fixture-worker'], os.environ)
+        child = os.posix_spawn('/proc/self/exe', ['/usr/bin/syncthing', *sys.argv], dict(os.environ, STNORESTART='1'))
         if not os.waitid(os.P_PID, child, os.WEXITED | os.WNOWAIT).si_status:
             os.waitpid(child, 0)
             return
@@ -193,7 +229,7 @@ def monitor():
         if cmd != b'restart\n':
             return
 
-if sys.argv[1:] == ['fixture-worker'] or '--no-restart' in sys.argv or os.environ.get('STNORESTART') == '1':
+if '--no-restart' in sys.argv or os.environ.get('STNORESTART') == '1':
     sys.exit(worker())
 # Linux lists a child under the thread that spawned it, which need not be MainPID.
 thread = threading.Thread(target=monitor)
@@ -202,8 +238,16 @@ thread.join()
 """
 
 
-def fake_unit_process(directory, binary, state, defaults):
-    """Give the manager a real, owned PID with its original launch environment."""
+def install_fixture_executable(binary):
+    # The daemon check compares executable inodes before inspecting processes.
+    # Give this fixture its own inode, separate from every other Python process.
+    shutil.copy("/usr/bin/python3", binary)
+
+
+def fake_unit_process(directory, binary, state, defaults, server=None):
+    """Give the manager a real, owned PID with its original launch environment.
+    The worker owns the fixture's listener and holds each accepted TCP socket
+    while the HTTP handler serves it."""
     argv = state["ExecStart"]
     state.update(MainPID=0, InvocationID=uuid.uuid4().hex)
     if argv[:2] != ["/usr/bin/syncthing", "serve"]:
@@ -215,10 +259,28 @@ def fake_unit_process(directory, binary, state, defaults):
     environment["INVOCATION_ID"] = state["InvocationID"]
     # Stock Syncthing's monitor starts the daemon that owns the exclusive data lock.
     environment["FIXTURE_LOCK"] = str(directory / state.get("fixture_lock", "syncthing.lock"))
+    pass_fds = []
+    receiver = None
+    if server is not None:
+        pass_fds.append(server.listener())
+        environment["FIXTURE_LISTENER"] = str(server.listener())
+        if not server.unix and server.tls_context is None:
+            sender, receiver = socket.socketpair(type=socket.SOCK_SEQPACKET)
+            server.server.set_owner(sender)
+            pass_fds.append(receiver.fileno())
+            environment["FIXTURE_CONNECTIONS"] = str(receiver.fileno())
     (directory / "serve").write_text(SERVE)
     process = subprocess.Popen(
-        argv, executable=binary, cwd=directory, env=environment, stdin=subprocess.PIPE, stdout=subprocess.PIPE
+        argv,
+        executable=binary,
+        cwd=directory,
+        env=environment,
+        stdin=subprocess.PIPE,
+        stdout=subprocess.PIPE,
+        pass_fds=pass_fds,
     )
+    if receiver is not None:
+        receiver.close()
     if not select.select([process.stdout], [], [], 5)[0] or process.stdout.read(1) != b"1":
         finish_unit(process)
         raise RuntimeError("fixture daemon did not acquire its lock")
@@ -299,6 +361,7 @@ class Core:
         systemctl=None,
         start=True,
         unix_socket=None,
+        hold_listener=True,
     ):
         self.temp = tempfile.TemporaryDirectory(prefix="foamy-syncthing-core-")
         self.home = Path(self.temp.name)
@@ -310,7 +373,7 @@ class Core:
         for name, source in (("systemctl", SYSTEMCTL), ("busctl", BUSCTL)):
             (self.bin / name).write_text(source)
             (self.bin / name).chmod(0o755)
-        (self.bin / "syncthing").symlink_to("/usr/bin/python3")
+        install_fixture_executable(self.bin / "syncthing")
         (self.home / "paths").write_text(PATHS)
         self.unit_process = None
         self.config_dir = self.home / "state" / "syncthing"
@@ -337,6 +400,8 @@ class Core:
             "FAKE_SYSTEMCTL_STATE": str(self.systemctl_path),
             "LANG": "C.UTF-8",
         }
+        # The fixture daemon holds the fake's listener unless a test says otherwise.
+        self.hold_listener = hold_listener
         self.set_systemctl(systemctl or {})
         self.flags = PLUGIN_FLAGS if flags is None else flags
         # An argv prefix the core runs under (silent_dns_prefix).
@@ -373,7 +438,8 @@ class Core:
         state.update(overrides)
         finish_unit(self.unit_process)
         defaults = {key: self.env[key] for key in ("HOME", "XDG_CONFIG_HOME", "XDG_STATE_HOME")}
-        self.unit_process = fake_unit_process(self.home, self.bin / "syncthing", state, defaults)
+        server = self.syncthing if self.hold_listener else None
+        self.unit_process = fake_unit_process(self.home, self.bin / "syncthing", state, defaults, server)
         tmp = self.systemctl_path.with_suffix(".tmp")
         tmp.write_text(json.dumps(state))
         tmp.replace(self.systemctl_path)
