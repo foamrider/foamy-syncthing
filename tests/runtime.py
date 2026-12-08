@@ -964,6 +964,8 @@ ShellRoot {
 
   readonly property var badLines: ['not json', '{"v":99,"type":"snapshot"}', '{"v":2,"type":"snapshot","revision":1,"state":{}}',
     '{"v":2,"type":"snapshot","revision":2147483647,"state":[]}',
+    '{"v":2,"type":"snapshot","revision":2147483647,"state":{"folders":"bad"}}',
+    '{"v":2,"type":"snapshot","revision":2147483647,"state":{"folders":[{"id":"work","path":"/a"},{"id":"work","path":"/b"}]}}',
     '{"v":2,"type":"result","id":"999999","ok":true}', '{"v":2,"type":"fatal","code":"x","message":"boom"}', '{"v":2,"type":"bogus"}']
   // Online with no restart under way.
   function settled() { return service.online && service.core.desiredRunning && !service.core.restartTimer.running }
@@ -978,6 +980,7 @@ ShellRoot {
     expect(function() { return settled() && service.core.generation > generation }, 10000, "the core runs before " + line, function() {
       var calls = 0, late = 0, error = null
       var running = service.core.generation
+      var revision = service.core.revision, lastState = JSON.stringify(service.core.snapshot)
       if (index > 0)
         check(running === generation + 1, "recover() starts one core before " + line + " (" + (running - generation) + " starts)")
       service.core.action("fake.hold", {}, function(ok, data, failure) { calls++; error = failure })
@@ -985,6 +988,7 @@ ShellRoot {
       expect(function() {
         return service.core.incompatible && service.phase === "core-incompatible" && calls === 1 && error && error.code === "core_unavailable" && !service.core.running
       }, 10000, "the core stops on " + line, function() {
+        check(service.core.revision === revision && JSON.stringify(service.core.snapshot) === lastState, "broken output preserves the last good snapshot")
         wait.after(500, function() {
           check(calls === 1, "the pending request failed once (" + calls + ")")
           check(!service.core.running && !service.core.restartTimer.running && service.core.generation === running, "no restart by itself after " + line)

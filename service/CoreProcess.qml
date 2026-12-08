@@ -1,5 +1,6 @@
 import QtQuick
 import Quickshell.Io
+import "Snapshot.js" as Snapshot
 import "../kit"
 import "../kit/FoamyNative.js" as FoamyNative
 
@@ -198,7 +199,7 @@ QtObject {
       failProtocol("core snapshot revision is invalid")
       return
     }
-    if (!message.state || typeof message.state !== "object" || Array.isArray(message.state)) {
+    if (!Snapshot.valid(message.state)) {
       failProtocol("core snapshot state is invalid")
       return
     }
