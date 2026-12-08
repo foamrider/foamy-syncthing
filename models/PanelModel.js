@@ -42,60 +42,62 @@ function pathLabel(path) {
     ? parts[parts.length - 1] : "Folder"
 }
 
+function folderStatus(status, paused) {
+  var state = String(status.state || "unknown")
+  var errors = Number(status.errors || 0) + Number(status.pullErrors || 0)
+  var needItems = Number(status.needTotalItems || 0)
+  // Match Syncthing's idle backlog state; it may require manual resolution.
+  var outOfSync = !paused && state === "idle" && needItems > 0
+  return {
+    state: state,
+    error: String(status.error || ""),
+    outOfSync: outOfSync,
+    problem: outOfSync || state === "error" || !!status.error || errors > 0,
+    // Preparing without queued work is not active synchronization.
+    syncing: !outOfSync && (needItems > 0 || state === "syncing"),
+    scanning: state.indexOf("scan") === 0,
+    errorDetails: status.errorDetails || [],
+    needItems: needItems,
+    needBytes: Number(status.needBytes || 0),
+    globalFiles: Number(status.globalFiles || 0),
+    globalBytes: Number(status.globalBytes || 0)
+  }
+}
+
+function sharedDeviceCount(devices, localId) {
+  var count = 0
+  for (var i = 0; i < devices.length; i++) {
+    var id = String((devices[i] || {}).deviceID || "")
+    if (id && id !== localId) count++
+  }
+  return count
+}
+
 function buildFolderRows(syncthing, homePath) {
+  if (!syncthing || !syncthing.folders) return []
   var rows = []
-  var source = syncthing && syncthing.folders ? syncthing.folders : []
-  var statuses = syncthing && syncthing.folderStatuses
-    ? syncthing.folderStatuses : ({})
-  var conflicts = syncthing && syncthing.conflictFolderIds
-    ? syncthing.conflictFolderIds : ({})
-  for (var i = 0; i < source.length; i++) {
-    var folder = source[i] || ({})
+  var statuses = syncthing.folderStatuses || {}
+  var conflicts = syncthing.conflictFolderIds || {}
+  for (var i = 0; i < syncthing.folders.length; i++) {
+    var folder = syncthing.folders[i] || {}
     var id = String(folder.id || "")
-    var status = statuses[id] || ({})
-    var state = String(status.state || "unknown")
-    var errors = Number(status.errors || 0) + Number(status.pullErrors || 0)
-    var needItems = Number(status.needTotalItems || 0)
-    // Match Syncthing's idle backlog state; it may require manual resolution.
-    var outOfSync = !folder.paused && state === "idle" && needItems > 0
+    var devices = folder.devices || []
     var configuredLabel = String(folder.label || "")
-    var folderDevices = folder.devices || []
-    var sharedDeviceCount = 0
-    for (var j = 0; j < folderDevices.length; j++) {
-      var deviceId = String((folderDevices[j] || {}).deviceID || "")
-      if (deviceId && (!syncthing || deviceId !== syncthing.localDeviceId)) {
-        sharedDeviceCount++
-      }
-    }
-    var resolvedPath = folder.path ? resolveFolderPath(folder.path, homePath) : ""
-    var pathName = resolvedPath ? pathLabel(resolvedPath) : (folder.path ? pathLabel(folder.path) : "")
-    rows.push({
+    var pathName = folder.path ? pathLabel(resolveFolderPath(folder.path, homePath) || folder.path) : ""
+    var row = folderStatus(statuses[id] || {}, folder.paused)
+    rows.push(Object.assign(row, {
       id: id,
-      // Syncthing's own label first, as in its Web UI; two "Docs" folders in
-      // different places stay distinguishable by their path line.
+      // Syncthing's label takes priority; paths distinguish equal labels.
       label: configuredLabel || pathName || id || "Unnamed folder",
       configuredLabel: configuredLabel,
       pathName: pathName,
       markerName: String(folder.markerName || ".stfolder"),
       path: String(folder.path || ""),
-      state: state,
-      error: String(status.error || ""),
-      outOfSync: outOfSync,
-      problem: outOfSync || state === "error" || !!status.error || errors > 0,
-      // Holds *.sync-conflict-* files (the helper's `conflicts` scan).
       conflict: conflicts[id] === true,
-      // Preparing without queued work is not active synchronization.
-      syncing: !outOfSync && (needItems > 0 || state === "syncing"),
-      scanning: state.indexOf("scan") === 0,
       paused: !!folder.paused,
-      devices: folderDevices,
-      errorDetails: status.errorDetails || [],
-      sharedDeviceCount: sharedDeviceCount,
-      needItems: needItems,
-      needBytes: Number(status.needBytes || 0),
-      globalFiles: Number(status.globalFiles || 0),
-      globalBytes: Number(status.globalBytes || 0)
-    })
+      devices: devices,
+      sharedDeviceCount: sharedDeviceCount(devices, syncthing.localDeviceId)
+    }))
   }
   return rows
 }
@@ -288,6 +290,44 @@ function overviewError(service) {
   return String(service.folderMutationError || service.controlError || service.packageError || service.conflictScanError || service.lastError || "")
 }
 
+function offlineDetail(service, waiting, tr) {
+  if (service.installationState === "incomplete" && service.installationBlocker)
+    return tr("{path} exists, but Syncthing isn't installed", {path: service.installationBlocker})
+  // For missing packages or an unverified endpoint, the UI already shows the next step.
+  if (service.installationState === "missing" || service.endpointUnverified) return ""
+  return waiting
+}
+
+function attentionSummary(service, rows, tr, tn) {
+  if (service.hasConflicts) {
+    var count = stateCount(rows, "conflict")
+    var detail = count > 0 ? tn("Sync conflicts in {count} folders", count, {count: count}) : tr("Sync conflicts detected")
+    return {title: "Needs attention", detail: detail, progress: -1}
+  }
+  if (stateCount(rows, "outOfSync") > 0)
+    return {title: "Out of sync", detail: tr("Check the affected folders in the Web UI"), progress: -1}
+  return {title: "Needs attention", detail: tr("Check the folder errors below"), progress: -1}
+}
+
+function syncingSummary(active, tr, tn) {
+  var remaining = total(active, "needBytes")
+  var bytes = total(active, "globalBytes")
+  var result = { title: "Syncing files", detail: "", progress: -1 }
+  var amount
+  if (remaining > 0) amount = formatBytes(remaining)
+  else {
+    var items = total(active, "needItems")
+    amount = tn("{count} items", items, {count: formatCount(items)})
+  }
+  result.detail = tr("{folder} · {amount} remaining", {folder: active.length === 1 ? active[0].label : tn("{count} folders", active.length, {count: active.length}),
+    amount: amount})
+  // Metadata/deletion work has no byte denominator. Never report completion
+  // while queued work remains, even when rounding would otherwise show 100%.
+  if (bytes > 0 && remaining > 0)
+    result.progress = Math.min(99, Math.max(0, Math.floor(100 * (bytes - remaining) / bytes)))
+  return result
+}
+
 function compactSummary(service, rows, translate, translatePlural) {
   var tr = translate || function(key, values) { return key.replace(/\{(\w+)\}/g, function(m, k) { return values && values[k] !== undefined ? values[k] : m }) }
   var tn = translatePlural || function(key, count, values) { return tr(key, values || {count: count}) }
@@ -300,42 +340,18 @@ function compactSummary(service, rows, translate, translatePlural) {
   }
   if (!service.online) {
     result.title = service.summaryText || result.title
-    // "Not installed" waits for nothing; the install button is the next step.
-    // An unverified endpoint waits for nothing either; the error line says why.
-    if (service.installationState === "missing" || service.endpointUnverified)
-      result.detail = ""
-    // Name the file to clean up; the bar tooltip shows only the title.
-    if (service.installationState === "incomplete" && service.installationBlocker)
-      result.detail = tr("{path} exists, but Syncthing isn't installed", {path: service.installationBlocker})
+    result.detail = offlineDetail(service, result.detail, tr)
     return result
   }
-  if (service.hasConflicts || stateCount(rows, "problem") > 0) {
-    var outOfSync = !service.hasConflicts && stateCount(rows, "outOfSync") > 0
-    var conflicted = stateCount(rows, "conflict")
-    result.title = outOfSync ? "Out of sync" : "Needs attention"
-    result.detail = service.hasConflicts ? (conflicted > 0
-        ? tn("Sync conflicts in {count} folders", conflicted, {count: conflicted}) : tr("Sync conflicts detected"))
-      : outOfSync ? tr("Check the affected folders in the Web UI") : tr("Check the folder errors below")
-    return result
-  }
+  if (service.hasConflicts || stateCount(rows, "problem") > 0)
+    return attentionSummary(service, rows, tr, tn)
   if (!rows.length) {
     result.title = "No shared folders"
     result.detail = tr("Add a folder in settings")
     return result
   }
   var active = rows.filter(function(row) { return !row.paused && row.syncing })
-  if (active.length) {
-    var remaining = total(active, "needBytes")
-    var bytes = total(active, "globalBytes")
-    result.title = "Syncing files"
-    result.detail = tr("{folder} · {amount} remaining", {folder: active.length === 1 ? active[0].label : tn("{count} folders", active.length, {count: active.length}),
-      amount: remaining > 0 ? formatBytes(remaining) : tn("{count} items", total(active, "needItems"), {count: formatCount(total(active, "needItems"))})})
-    // Metadata/deletion work has no byte denominator. Never report completion
-    // while queued work remains, even when rounding would otherwise show 100%.
-    if (bytes > 0 && remaining > 0)
-      result.progress = Math.min(99, Math.max(0, Math.floor(100 * (bytes - remaining) / bytes)))
-    return result
-  }
+  if (active.length) return syncingSummary(active, tr, tn)
   if (stateCount(rows, "scanning") > 0) {
     result.title = "Scanning folders"
     result.detail = tr("Checking local changes")

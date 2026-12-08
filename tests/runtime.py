@@ -963,6 +963,7 @@ ShellRoot {
   }
 
   readonly property var badLines: ['not json', '{"v":99,"type":"snapshot"}', '{"v":2,"type":"snapshot","revision":1,"state":{}}',
+    '{"v":2,"type":"snapshot","revision":2147483647,"state":[]}',
     '{"v":2,"type":"result","id":"999999","ok":true}', '{"v":2,"type":"fatal","code":"x","message":"boom"}', '{"v":2,"type":"bogus"}']
   // Online with no restart under way.
   function settled() { return service.online && service.core.desiredRunning && !service.core.restartTimer.running }
