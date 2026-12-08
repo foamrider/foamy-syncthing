@@ -107,7 +107,15 @@ QtObject {
   readonly property string syncActivityDetail: String(currentActivity.detail || "")
 
   // Folder ids whose directory holds *.sync-conflict-* files ({id: true}).
-  property var conflictFolderIds: ({})
+  // Match the last successful scan against the current roots before exposing a flag.
+  readonly property var conflictFolderIds: {
+    const ids = Object.create(null)
+    for (const folder of conflictRoots)
+      if (conflictPaths[folder.id] === folder.path)
+        ids[folder.id] = true
+    return ids
+  }
+  property var conflictPaths: ({})
   readonly property bool hasConflicts: Object.keys(conflictFolderIds).length > 0
   property string conflictScanError: ""
   property string conflictOutput: ""
@@ -118,9 +126,19 @@ QtObject {
   property bool conflictRescan: false
   // No helper for this CPU: the scan is not attempted again.
   property bool conflictScanUnavailable: false
-  readonly property string folderKey: folders.map(function (folder) {
-    return String(folder.id || "") + "\u0001" + String(folder.path || "")
-  }).join("\u0000")
+  readonly property var conflictRoots: {
+    const roots = []
+    for (const folder of folders) {
+      const path = PanelModel.resolveFolderPath(folder.path, homePath)
+      if (path)
+        roots.push({
+          id: folder.id,
+          path: path
+        })
+    }
+    return roots
+  }
+  readonly property string folderKey: JSON.stringify(conflictRoots)
 
   function localPath(url) {
     var value = String(url || "")
@@ -421,28 +439,22 @@ QtObject {
       conflictRescan = true
       return
     }
-    var scanned = folders.filter(function (folder) {
-      return PanelModel.resolveFolderPath(folder.path, root.homePath) !== ""
-    })
     scannedFolderKey = folderKey
-    if (!scanned.length) {
-      conflictFolderIds = ({})
+    if (!conflictRoots.length) {
+      conflictPaths = ({})
       conflictScanError = ""
       return
     }
-    // Syncthing keeps a folder path as entered ("~/Sync"); the helper walks
-    // paths literally, so expand it here as the folder rows do.
-    var payload = JSON.stringify(scanned.map(function (folder) {
-      return PanelModel.resolveFolderPath(folder.path, root.homePath)
+    var payload = JSON.stringify(conflictRoots.map(function (folder) {
+      return folder.path
     }))
     // Bound UTF-8 below the helper's 1 MiB limit without putting paths in argv.
     if (payload.length > 262144) {
       conflictScanError = root.tr("Could not check for Syncthing conflicts")
       return
     }
-    conflictScanFolders = scanned.map(function (folder) {
-      return String(folder.id || "")
-    })
+    // Keep the ID and resolved path that each position in the reply describes.
+    conflictScanFolders = conflictRoots
     conflictInput = payload
     conflictOutput = ""
     conflictScan.stdinEnabled = true
@@ -468,12 +480,12 @@ QtObject {
       // Keep the last known result; retry on the next folder change or timer.
       conflictScanError = root.tr("Could not check for Syncthing conflicts")
     } else {
-      var next = ({})
-      for (var i = 0; i < flags.length; i++)
+      const next = Object.create(null)
+      for (let i = 0; i < flags.length; i++)
         if (flags[i] === true)
-          next[conflictScanFolders[i]] = true
+          next[conflictScanFolders[i].id] = conflictScanFolders[i].path
       conflictScanError = ""
-      conflictFolderIds = next
+      conflictPaths = next
     }
     if (conflictRescan) {
       conflictRescan = false

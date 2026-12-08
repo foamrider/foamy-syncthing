@@ -270,15 +270,15 @@ assert sys.argv[1:] == ["conflicts"], sys.argv
 paths = json.load(sys.stdin)
 with Path(os.environ["TEST_CONFLICT_STATE"]).open("a") as output:
     output.write(json.dumps({"paths":paths, "cmdline":Path("/proc/self/cmdline").read_bytes().decode()}) + "\\n")
-if paths in (["stall"], ["destroy"]): time.sleep(30)
-if paths == ["gated"]:
+if "stall" in paths or "destroy" in paths: time.sleep(30)
+if paths == ["gated"] or "root-gate" in paths:
     # Held until the test removes the gate file (at most 20 s).
     until = time.monotonic() + 20
     while os.path.exists(os.environ["TEST_CONFLICT_GATE"]) and time.monotonic() < until:
         time.sleep(0.02)
-if paths == ["fail"]: sys.exit(1)
-if paths == ["invalid"]: print("unexpected")
-elif paths == ["short"]: print("[]")
+if "fail" in paths: sys.exit(1)
+if "invalid" in paths: print("unexpected")
+elif "short" in paths: print("[]")
 else: print(json.dumps([path == "found" for path in paths]))
 """)
             # Isolate the host adapter, while exercising the actual QML functions,
@@ -361,13 +361,13 @@ ShellRoot {
           scanner.homePath = ""
         }
         function test_2_failure_retains_status_and_recovery() {
-          scanner.conflictFolderIds = {f0: true}
-          scan(["fail"])
+          scan(["found"])
+          scan(["found", "fail"])
           verify(scanner.conflictScanError !== "")
           compare(scanner.hasConflicts, true)
-          scan(["invalid"])
+          scan(["found", "invalid"])
           verify(scanner.conflictScanError !== "")
-          scan(["short"])
+          scan(["found", "short"])
           verify(scanner.conflictScanError !== "")
           compare(scanner.hasConflicts, true)
           scan(["clear"])
@@ -375,14 +375,14 @@ ShellRoot {
           compare(scanner.hasConflicts, false)
         }
         function test_3_deadline_and_busy() {
-          scanner.conflictFolderIds = {f0: true}
-          scanner.folders = [{id:"f0", path:"stall"}]
+          scan(["found"])
+          scanner.folders = [{id:"f0", path:"found"}, {id:"f1", path:"stall"}]
           scanner.scanConflicts()
           scanner.scanConflicts()
           // Once the stalled scan really runs, a short deadline (a new
           // interval restarts the running timer) has to end it.
           // The stub logs a run first thing (its Python start can be slow).
-          waitForCommand(["/usr/bin/grep", "-qF", '"paths": ["stall"]', CONFLICT_STATE_FILE])
+          waitForCommand(["/usr/bin/grep", "-qF", '"paths": ["found", "stall"]', CONFLICT_STATE_FILE])
           scanner.conflictDeadline.interval = 250
           tryCompare(scanner, "conflictInput", "", 20000)
           verify(scanner.conflictScanError !== "")
@@ -393,8 +393,8 @@ ShellRoot {
           compare(scanner.conflictScanError, "")
         }
         function test_4_limits_empty_and_offline() {
-          scanner.conflictFolderIds = {f0: true}
-          scan(["x".repeat(262145)])
+          scan(["found"])
+          scan(["found", "x".repeat(262145)])
           verify(scanner.conflictScanError !== "")
           compare(scanner.hasConflicts, true)
           scan([])
@@ -446,12 +446,32 @@ ShellRoot {
           }, 20000, "the follow-up scan of the latest folder set")
           compare(JSON.stringify(scanner.conflictFolderIds), JSON.stringify({f1: true}))
         }
+        function test_7b_reconfigured_folders_drop_cached_and_late_flags() {
+          scan(["found", "found", "found"])
+          waitForCommand(["/usr/bin/touch", GATE])
+          scanner.folders = scanner.folders.concat([{id:"gate", path:"root-gate"}])
+          scanner.scanConflicts()
+          waitForCommand(["/usr/bin/grep", "-qF", '"root-gate"', CONFLICT_STATE_FILE])
+          // Keep one pair, move another ID, and give the old path a new ID.
+          scanner.folders = [{id:"f0", path:"clean"}, {id:"new", path:"found"}, {id:"f2", path:"found"},
+                             {id:"fail", path:"fail"}]
+          scanner.scanConflicts()
+          var beforeReply = JSON.stringify(scanner.conflictFolderIds)
+          waitForCommand(["/usr/bin/rm", "-f", GATE])
+          tryVerify(function() { return scanner.conflictScanError !== "" && !scanner.conflictScan.running }, 20000)
+          compare(beforeReply, JSON.stringify({f2:true}), "cached flags follow only the original pair")
+          compare(JSON.stringify(scanner.conflictFolderIds), JSON.stringify({f2:true}), "late flags follow only the original pair")
+          scanner.folders = scanner.folders.slice(0, 3)
+          scanner.scanConflicts()
+          tryCompare(scanner, "conflictInput", "", 20000)
+          verify(scanner.conflictFolderIds.new && scanner.conflictFolderIds.f2 && !scanner.conflictFolderIds.f0)
+        }
         // Last: it leaves the helper missing for the shared scanner.
         function test_8_a_missing_helper_is_reported_once() {
+          scan(["found"])
           probe.command = ["/usr/bin/mv", STUB, STUB + ".off"]
           root.probeFinished = false; probe.running = true
           tryCompare(root, "probeFinished", true, 20000)
-          scanner.conflictFolderIds = {f0: true}
           scan(["found"])
           compare(scanner.conflictScanError, FoamyNative.UNAVAILABLE_TEXT)
           compare(scanner.conflictScanUnavailable, true)
@@ -507,21 +527,21 @@ ShellRoot {
                 if "CONFLICT_SCAN failed: " in line
             ]
             self.assertEqual(failed, [], "failed scene cases")
-            self.assertIn("CONFLICT_SCAN passed=9 failed=0", output)
+            self.assertIn("CONFLICT_SCAN passed=10 failed=0", output)
             records = [json.loads(line) for line in state.read_text().splitlines()]
             self.assertEqual(records[0]["paths"], ['private-Canary-847 📁 "quote"\n--exec', "-leading-dash"])
             self.assertIn(["/home/me/Sync"], [record["paths"] for record in records])
             for record in records:
                 # The paths travel on stdin only.
                 self.assertEqual(record["cmdline"].split("\x00")[:-1], ["/usr/bin/python3", str(stub), "conflicts"])
-            self.assertEqual(sum(record["paths"] == ["stall"] for record in records), 1)
+            self.assertEqual(sum(record["paths"] == ["found", "stall"] for record in records), 1)
             self.assertEqual(sum(record["paths"] == ["counted"] for record in records), 1)
             self.assertEqual(sum(record["paths"] == ["counted", "counted"] for record in records), 2)
             walks = [record["paths"] for record in records]
             self.assertEqual(walks.count(["gated"]), 1)
             self.assertEqual(walks.count(["gated", "found", "clean"]), 1)
             self.assertNotIn(["gated", "found"], walks)
-            print("CONFLICT_SCAN passed=9 failed=0")
+            print("CONFLICT_SCAN passed=10 failed=0")
 
 
 if __name__ == "__main__":

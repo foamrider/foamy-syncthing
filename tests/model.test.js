@@ -282,3 +282,56 @@ test("encrypted shares are never offered as plain ones", () => {
   assert.deepEqual(plain(panel.pendingOfferOptions(null)), []);
   assert.deepEqual(plain(panel.deviceOptions({ devices: null })), []);
 });
+
+test("snapshot lists and pending-folder maps enforce native limits before projection", () => {
+  const { valid } = model("service/Snapshot.js");
+  const folders = items => ({ folders: items });
+  const folder = { id: "f", path: "~/Sync" };
+  assert.equal(valid(folders([folder, { ...folder, path: "~/Other" }])), false);
+  const devices = items => ({ devices: items });
+  const withFolder = fields => folders([{ ...folder, ...fields }]);
+  const record = (entries, item) => Object.fromEntries(Array.from({ length: entries }, (_, i) => [String(i), item]));
+  const offer = { label: "Work", receiveEncrypted: false, remoteEncrypted: true };
+  const checks = [
+    [folders, folder, 128], [devices, { id: "d" }, 256],
+    [items => withFolder({ devices: items }), { id: "peer" }, 64],
+    [items => withFolder({ status: { errors: items } }), { path: "file", error: "busy" }, 4],
+    [items => ({ pendingDevices: items }), { id: "d" }, 64],
+    [items => ({ nearbyDevices: items }), { id: "d", addresses: null }, 64],
+    [items => ({ nearbyDevices: [{ id: "d", addresses: items }] }), "tcp://host", 8],
+    [items => ({ activity: { files: items } }), { folderId: "f", detail: "file" }, 12],
+  ];
+  for (const [state, item, limit] of checks) {
+    assert.ok(valid(state(null)));
+    const rows = Array.from({ length: limit }, (_, i) => state === folders ? { ...item, id: String(i) } : item);
+    assert.ok(valid(state(rows)));
+    for (const invalid of ["rows", {}, [null], Array(limit + 1).fill(item)]) {
+      assert.equal(valid(state(invalid)), false, "invalid list with native limit " + limit);
+    }
+  }
+  const pending = offers => ({ pendingFolders: { f: { offeredBy: offers } } });
+  assert.ok(valid(pending(record(16, offer))));
+  assert.ok(valid({ pendingFolders: record(32, { offeredBy: {} }) }));
+  for (const state of [pending(null), pending([]), pending(record(17, offer)), pending({ d: {} }), pending({ d: { ...offer, remoteEncrypted: "no" } }),
+    { pendingFolders: null }, { pendingFolders: record(33, { offeredBy: {} }) }]) {
+    assert.equal(valid(state), false);
+  }
+});
+
+test("snapshot fields reject malformed rows and oversized text while preserving valid v2 fields", () => {
+  const { valid } = model("service/Snapshot.js");
+  const folder = { id: "f", path: "~/Sync", status: null, devices: null };
+  const folders = fields => ({ folders: [{ ...folder, ...fields }] });
+  assert.ok(valid(folders({ path: "é".repeat(2048) })));
+  assert.ok(valid(folders({ label: "x".repeat(510) + "\uFFFD\uFFFD" })));
+  assert.ok(valid({ folders: [folder], pendingFolders: {}, activity: { files: null }, future: {} }));
+  for (const state of [folders({ path: "é".repeat(2049) }), folders({ label: "x".repeat(513) }), folders({ path: "\uD800" }),
+    { folders: [{}] }, folders({ id: 1 }), folders({ path: [] }), folders({ paused: 1 }), folders({ devices: [{}] }),
+    folders({ status: { needBytes: "0" } }), folders({ status: { errors: ["file"] } }),
+    { devices: [{ id: "peer", connected: "no" }] }, { nearbyDevices: [{ id: "p", addresses: [42] }] },
+    { connection: { online: "false" } }, { connection: { error: "oops" } }, { counts: { devices: -1 } },
+    { counts: { folders: 129 } }, folders({ status: { globalBytes: 1e30 } }),
+    { lifecycle: { canControl: 1 } }, { activity: { current: [] } }, { identity: [] }, { webUi: { url: {} } }]) {
+    assert.equal(valid(state), false, JSON.stringify(state).slice(0, 100));
+  }
+});

@@ -3,9 +3,7 @@
 # only to drop fixed entries or after reviewing every added one; never to pass a check.
 Panel.qml: missing-property: Member "foreground" not found on type "QObject" | return bar ? bar.foreground : Commons.Color.foreground
 Panel.qml: missing-property: Member "urgent" not found on type "QObject" | return bar ? bar.urgent : Commons.Color.urgent
-Service.qml: block-scope-var-declaration: var declaration in block scope is hoisted to function scope | for (var i = 0; i < flags.length; i++)
 Service.qml: block-scope-var-declaration: var declaration in block scope is hoisted to function scope | for (var i = 0; i < folders.length; i++) {
-Service.qml: block-scope-var-declaration: var declaration in block scope is hoisted to function scope | var next = ({})
 ServiceRegistry.qml: import: Type ServiceRegistry not declared as singleton in qmldir but using pragma Singleton
 preview/Preview.qml: unqualified: Unqualified access | editingSettings: ["settings", "add-folder", "unlink"].indexOf(preview.previewState) >= 0
 preview/Preview.qml: unqualified: Unqualified access | preview.apply(view)
