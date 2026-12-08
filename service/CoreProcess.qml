@@ -194,8 +194,12 @@ QtObject {
   }
 
   function acceptSnapshot(message) {
-    if (!Number.isInteger(message.revision) || message.revision <= revision || !message.state || typeof message.state !== "object") {
+    if (!Number.isInteger(message.revision) || message.revision <= revision) {
       failProtocol("core snapshot revision is invalid")
+      return
+    }
+    if (!message.state || typeof message.state !== "object" || Array.isArray(message.state)) {
+      failProtocol("core snapshot state is invalid")
       return
     }
     snapshot = message.state
